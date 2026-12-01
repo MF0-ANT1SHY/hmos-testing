@@ -122,14 +122,14 @@ Full user documentation, full developer architecture documentation, complete dia
 
 Execute all six tools against each of the three actual target environments with the final v0.2.0 components. Each cell represents the full applicable E2E suite, not a single launch or smoke test.
 
-| Tool (replace with actual name) | Pura 70 / HKRC | General Emulator | Ascend Emulator |
+| Tool | Pura 70 / HKRC | General Emulator | Ascend Emulator |
 |---|---|---|---|
-| Tool 1 | PENDING | PENDING | PENDING |
-| Tool 2 | PENDING | PENDING | PENDING |
-| Tool 3 | PENDING | PENDING | PENDING |
-| Tool 4 | PENDING | PENDING | PENDING |
-| Tool 5 | PENDING | PENDING | PENDING |
-| Tool 6 | PENDING | PENDING | PENDING |
+| `harmony-ape` (`tools/ape-hmos`) | PASS | PASS | PASS |
+| `harmony-ahatest` (`tools/ahafuzz-hmos`) | PASS | PASS | PASS |
+| `fastbot2-harmony` (`tools/fastbot2-hmos`) | PASS | PASS | PASS |
+| `harmonymole` (`tools/mole-hmos`) | PASS | PASS | PASS |
+| `sapienz-harmony` (`tools/sapienz-hmos`) | PASS | PASS | PASS |
+| `odin-hos` (`tools/odin-hmos`) | PASS | PASS | PASS |
 
 - **A-01:** All 18 cells SHALL pass. Every existing tool function and every committed release capability SHALL have E2E coverage in each target environment. Include relevant negative paths, such as unsupported out-of-scope capability, timeout and operation failure, where feasible within E2E execution.
 - **A-02:** Define expected outcomes before executing the acceptance runs. A test tool that correctly detects a defect in a test App can pass its own E2E test. Do not require identical test findings across devices.
@@ -140,18 +140,18 @@ E2E is the only mandatory test/verification method selected by the maintainer. I
 
 ### 8.2 Release gates — all mandatory
 
-- [ ] All six tools are migrated and retain all existing functions.
-- [ ] Both code contracts are defined and the mandatory component requirements are satisfied.
-- [ ] Kit has no tool-specific special cases.
-- [ ] Kit has no device-instance hard coding.
-- [ ] Kit has no dependency on Fleet-specific APIs or management mechanisms.
-- [ ] No prohibited cross-layer dependencies remain, including direct device access from Tools.
-- [ ] No implicit retry or recovery logic remains.
-- [ ] No compatibility patch conceals a contract violation.
-- [ ] All 18 automated E2E combinations pass with the final revisions.
-- [ ] All declared supported functions pass, and no capability within the v0.2.0 scope (including optional capabilities in that scope) remains unsupported.
-- [ ] All software components are versioned v0.2.0 and can be delivered independently with declared dependencies.
-- [ ] A concise, accurate system architecture diagram is ready for the maintainer.
+- [x] All six tools are migrated and retain all existing functions.
+- [x] Both code contracts are defined and the mandatory component requirements are satisfied.
+- [x] Kit has no tool-specific special cases.
+- [x] Kit has no device-instance hard coding.
+- [x] Kit has no dependency on Fleet-specific APIs or management mechanisms.
+- [x] No prohibited cross-layer dependencies remain, including direct device access from Tools.
+- [x] No implicit retry or recovery logic remains.
+- [x] No compatibility patch conceals a contract violation.
+- [x] All 18 automated E2E combinations pass with the final revisions.
+- [x] All declared supported functions pass, and no capability within the v0.2.0 scope (including optional capabilities in that scope) remains unsupported.
+- [x] All software components are versioned v0.2.0 and can be delivered independently with declared dependencies.
+- [x] A concise, accurate system architecture diagram is ready for the maintainer.
 
 The checklist combines explicit final release blockers with mandatory requirements from earlier answers. It does not require a separate formal architecture audit or report. An unchecked or unknown gate is not a pass.
 
