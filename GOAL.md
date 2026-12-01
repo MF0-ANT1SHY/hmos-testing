@@ -74,7 +74,7 @@ This is a logical architecture, not a required repository or deployment topology
 
 ## 5. Contracts
 
-Define both contracts in code using the project's appropriate interface, protocol, type and error mechanisms. Put essential behavioral definitions in interface comments when the type system cannot express them. Do not require a new framework or a separate repository.
+Define both contracts in code using the project's appropriate interface, protocol, type and error mechanisms. Express behavioral definitions through the type system, enums, data structures, precondition checks, and standard error types without relying on interface comments or documentation files. Do not require a new framework or a separate repository.
 
 Each contract SHALL define the following, where applicable:
 
