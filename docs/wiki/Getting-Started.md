@@ -19,10 +19,10 @@ pip install "hmos-real-device @ git+https://github.com/MF0-ANT1SHY/hmos-real-dev
 pip install "hmos-fleet @ git+https://github.com/MF0-ANT1SHY/hmos-fleet.git@v0.3.0"
 
 # 3. Testing tools (install the ones you need)
-pip install "harmony-ape @ git+https://github.com/MF0-ANT1SHY/ape-hmos.git@v0.3.2"
+pip install "harmony-ape @ git+https://github.com/MF0-ANT1SHY/ape-hmos.git@v0.3.3"
 pip install "odin-hos @ git+https://github.com/MF0-ANT1SHY/odin-hmos.git@v0.3.1"
 pip install "ahatest-harmony @ git+https://github.com/MF0-ANT1SHY/ahafuzz-hmos.git@v0.3.0"
-pip install "fastbot2-harmony @ git+https://github.com/MF0-ANT1SHY/fastbot2-hmos.git@v0.3.0"
+pip install "fastbot2-harmony @ git+https://github.com/MF0-ANT1SHY/fastbot2-hmos.git@v0.3.1"
 pip install "sapienz-harmony @ git+https://github.com/MF0-ANT1SHY/sapienz-hmos.git@v0.3.0"
 pip install "harmonymole @ git+https://github.com/MF0-ANT1SHY/mole-hmos.git@v0.3.0"
 ```

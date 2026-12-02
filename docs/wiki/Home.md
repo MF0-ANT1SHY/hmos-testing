@@ -38,10 +38,10 @@ run(device: SemanticDevice, parsers: Parser, target: Target, budget: Budget, out
 | `hmos-real-device` | `hmos-real-device` | `v0.3.0` | Physical HarmonyOS device provider (HDC / SSH tunnel) |
 | `hmos-fleet` | `hmos-fleet` | `v0.3.0` | Virtual emulator lease provider (General & Ascend) |
 | `HarmonyEmulator` | — | `v0.3.0` | Emulator images and guest runtime |
-| `ape-hmos` | `harmony-ape` | `v0.3.2` | Dynamic GUI abstraction & SATA exploration (APE) |
+| `ape-hmos` | `harmony-ape` | `v0.3.3` | Dynamic GUI abstraction & SATA exploration (APE) |
 | `odin-hmos` | `odin-hos` | `v0.3.1` | GUI trace replay and bloat/performance comparison (Odin) |
 | `ahafuzz-hmos` | `ahatest-harmony` | `v0.3.0` | Want-aware GUI & component testing (AHATest) |
-| `fastbot2-hmos` | `fastbot2-harmony` | `v0.3.0` | Model-based RL GUI testing (Fastbot2) |
+| `fastbot2-hmos` | `fastbot2-harmony` | `v0.3.1` | Model-based RL GUI testing (Fastbot2) |
 | `sapienz-hmos` | `sapienz-harmony` | `v0.3.0` | Multi-objective NSGA-II GUI testing (Sapienz) |
 | `mole-hmos` | `harmonymole` | `v0.3.0` | Attribute-sensitive reachability & directed replay (HarmonyMole) |
 

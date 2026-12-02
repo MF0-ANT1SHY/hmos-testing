@@ -59,6 +59,9 @@ from testing_core import (
 _BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
 class HarmonyParser:
+    def __init__(self) -> None:
+        self._pids: dict[str, set[int]] = {}
+
     def layout(self, raw: str) -> LayoutTree:
         if not raw.strip():
             return LayoutTree(())
@@ -127,23 +130,46 @@ class HarmonyParser:
         )
 
     def processes(self, raw: str, bundle_name: str) -> ProcessInfo:
+        # HarmonyOS `ps -A` truncates CMD to the last 15 characters
+        # (e.g. "com.xunmeng.pinduoduo.hos" -> "g.pinduoduo.hos").
         pids = []
+        tail15 = bundle_name[-15:]
         for line in raw.splitlines():
             parts = line.split()
-            if len(parts) >= 2 and bundle_name in parts[-1]:
-                for tok in parts[:3]:
-                    if tok.isdigit():
-                        pids.append(int(tok))
-                        break
+            if len(parts) < 2:
+                continue
+            cmd = parts[-1]
+            if cmd == bundle_name or cmd == tail15 or (len(cmd) >= 8 and bundle_name.endswith(cmd)):
+                if parts[0].isdigit():
+                    pids.append(int(parts[0]))
+        if pids:
+            self._pids[bundle_name] = set(pids)
         return ProcessInfo(alive=bool(pids), pid=pids[0] if pids else None, pids=tuple(pids))
 
     def counters(self, raw: str) -> ProcessCounters:
         return ProcessCounters(pid=0, start_tick=0, cpu_ns=0, pss_bytes=0)
 
     def foreground(self, raw: str, bundle_name: str) -> ForegroundState:
+        # HarmonyOS `hidumper -s WindowManagerService -a -a` reports
+        # `Focus window: <winId>` and a table row `<WindowName> <DisplayId> <Pid> <WinId> ...`.
         if not raw.strip():
             return ForegroundState.UNKNOWN
-        return ForegroundState.FOREGROUND if bundle_name in raw else ForegroundState.BACKGROUND
+        if bundle_name in raw:
+            return ForegroundState.FOREGROUND
+        m = re.search(r"Focus window:\s*(\d+)", raw)
+        if not m:
+            return ForegroundState.UNKNOWN
+        focus_win = m.group(1)
+        known_pids = self._pids.get(bundle_name, set())
+        short_win = bundle_name.rsplit(".", 1)[-1]
+        for line in raw.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[3] == focus_win:
+                wname, pid_s = parts[0], parts[2]
+                if (pid_s.isdigit() and int(pid_s) in known_pids) or wname.startswith(short_win):
+                    return ForegroundState.FOREGROUND
+                return ForegroundState.BACKGROUND
+        return ForegroundState.UNKNOWN
 
     def common_events(self, raw: str, bundle_name: str) -> CommonEventList:
         events = []
