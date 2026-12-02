@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arkui-gui-model"
+version = "0.1.0"
+description = "Modular declarative ArkUI GUI modeling, equivalence classes, and two-tier lazy observation for HarmonyOS testing tools"
+requires-python = ">=3.10"
+dependencies = ["testing-core>=0.3,<0.4"]
+
+[tool.setuptools.packages.find]
+include = ["arkui_model*"]
