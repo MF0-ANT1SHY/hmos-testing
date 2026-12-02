@@ -23,6 +23,7 @@ from testing_core import (
     ShellResult,
 )
 
+from .inspector import IncrementalInspectorRefiner
 from .runtime import ArkUILightweightProbe, ArkUIRuntimeSignal, hamming64
 
 
@@ -30,6 +31,7 @@ from .runtime import ArkUILightweightProbe, ArkUIRuntimeSignal, hamming64
 class LazyCacheStats:
     total_dump_calls: int = 0
     hits_consecutive_tx: int = 0
+    hits_inspector_synth: int = 0
     hits_equiv_cache: int = 0
     full_uitest_dumps: int = 0
     probe_ms_total: float = 0.0
@@ -43,12 +45,13 @@ class LazyCacheStats:
     def cache_hit_rate(self) -> float:
         if self.total_dump_calls <= 0:
             return 0.0
-        return (self.hits_consecutive_tx + self.hits_equiv_cache) / self.total_dump_calls
+        return (self.hits_consecutive_tx + self.hits_inspector_synth + self.hits_equiv_cache) / self.total_dump_calls
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "total_dump_calls": self.total_dump_calls,
             "hits_consecutive_tx": self.hits_consecutive_tx,
+            "hits_inspector_synth": self.hits_inspector_synth,
             "hits_equiv_cache": self.hits_equiv_cache,
             "full_uitest_dumps": self.full_uitest_dumps,
             "cache_hit_rate_pct": round(self.cache_hit_rate * 100.0, 1),
@@ -57,8 +60,7 @@ class LazyCacheStats:
             "avg_effective_ms": round(
                 (self.probe_ms_total + self.visual_ms_total + self.full_dump_ms_total)
                 / max(self.total_dump_calls, 1),
-                1,
-            ),
+                1),
             "unique_routes": len(self.unique_routes),
             "unique_navs": len(self.unique_navs),
             "unique_overlays": len(self.unique_overlays),
@@ -99,6 +101,8 @@ class ArkUIObservingDevice:
         max_cache_reuses: int = 6,
         visual_hamming_threshold: int = 4,
         enable_equiv_cache: bool = True,
+        enable_inspector_synthesis: bool = True,
+        screen_size: tuple[int, int] = (1080, 2340),
     ) -> None:
         self._inner = inner
         self._probe = probe
@@ -106,6 +110,8 @@ class ArkUIObservingDevice:
         self._max_reuses = max_cache_reuses
         self._vis_thr = visual_hamming_threshold
         self._enable_equiv_cache = enable_equiv_cache
+        self._enable_inspector_synth = enable_inspector_synthesis
+        self._refiner = IncrementalInspectorRefiner(screen_w=screen_size[0], screen_h=screen_size[1])
 
         self.stats = LazyCacheStats()
         self.latest_signal: ArkUIRuntimeSignal | None = None
@@ -133,7 +139,7 @@ class ArkUIObservingDevice:
         if sig is not None:
             self._record_signal(sig)
 
-            # Fast-Path A: Consecutive exact transactionFlags + UINodeCount + route + overlay unchanged
+            # Fast-Path L0: Consecutive exact transactionFlags + UINodeCount + route + overlay unchanged (~110ms)
             if (
                 sig.in_foreground
                 and sig.tx_flags
@@ -144,34 +150,44 @@ class ArkUIObservingDevice:
                 self.stats.hits_consecutive_tx += 1
                 return ShellResult(exit_code=0, output=self._last_raw_json)
 
-            # Fast-Path B: Cross-step equivalence-class cache hit with fast local-widget guard (~72ms -inspector)
-            # Falls back to render-frame dHash only if probe does not expose `capture_local_guard`.
+            # Fast-Path L1: Direct Incremental ArkUI Inspector Synthesis (~72ms -inspector -> refined canonical tree)
+            # Eliminates BOTH cold-miss uitest latency (~935ms) AND stale-coordinate cache issues!
+            if (
+                self._enable_inspector_synth
+                and sig.in_foreground
+                and sig.win_id is not None
+                and hasattr(self._probe, "fetch_inspector_raw")
+            ):
+                ti0 = time.perf_counter()
+                insp_raw = self._probe.fetch_inspector_raw(self._bundle, sig.win_id)
+                refined_doc, inter_cnt = (
+                    self._refiner.synthesize(insp_raw, self._bundle, sig) if insp_raw else (None, 0)
+                )
+                self.stats.visual_ms_total += (time.perf_counter() - ti0) * 1000.0
+                if refined_doc is not None and inter_cnt > 0:
+                    self.stats.hits_inspector_synth += 1
+                    out_json = json.dumps(refined_doc, separators=(",", ":"), ensure_ascii=False)
+                    self._last_exact_tx = sig.exact_tx_fingerprint
+                    self._last_raw_json = out_json
+                    return ShellResult(exit_code=0, output=out_json)
+
+            # Fast-Path L1b (when probe has no fetch_inspector_raw, e.g. custom visual probe): Equiv-class cache
             if (
                 self._enable_equiv_cache
+                and not (self._enable_inspector_synth and hasattr(self._probe, "fetch_inspector_raw"))
                 and sig.in_foreground
                 and sig.ui_node_count is not None
                 and sig.cache_bucket_key in self._cache
             ):
                 entries = self._cache[sig.cache_bucket_key]
                 eligible = [e for e in entries if e.reuses < self._max_reuses]
-                if eligible:
+                if eligible and hasattr(self._probe, "capture_dhash"):
                     tv0 = time.perf_counter()
-                    use_local = hasattr(self._probe, "capture_local_guard")
-                    if use_local:
-                        cur_guard = self._probe.capture_local_guard(self._bundle, sig.win_id)
-                    elif hasattr(self._probe, "capture_dhash"):
-                        cur_guard = self._probe.capture_dhash()
-                    else:
-                        cur_guard = ""
+                    cur_guard = self._probe.capture_dhash()
                     self.stats.visual_ms_total += (time.perf_counter() - tv0) * 1000.0
                     if cur_guard:
                         for entry in eligible:
-                            matched = (
-                                (entry.dhash == cur_guard)
-                                if use_local
-                                else (bool(entry.dhash) and hamming64(entry.dhash, cur_guard) <= self._vis_thr)
-                            )
-                            if matched:
+                            if entry.dhash and hamming64(entry.dhash, cur_guard) <= self._vis_thr:
                                 entry.reuses += 1
                                 self.stats.hits_equiv_cache += 1
                                 updated_sig = ArkUIRuntimeSignal(
@@ -192,7 +208,8 @@ class ArkUIObservingDevice:
                                 self._last_raw_json = _inject_runtime_json(entry.raw_json, updated_sig)
                                 return ShellResult(exit_code=0, output=self._last_raw_json)
 
-        # Tier 2: Full uitest dumpLayout on cache miss
+        # Fallback L2: Full uitest dumpLayout ONLY for non-foreground / system dialogs / opaque Flutter surfaces
+        # (Zero redundant -inspector call after uitest!)
         self.stats.full_uitest_dumps += 1
         td0 = time.perf_counter()
         res = self._inner.dump_layout()
@@ -200,12 +217,14 @@ class ArkUIObservingDevice:
 
         if res.exit_code == 0 and res.output and sig is not None:
             cur_guard = sig.frame_dhash
-            if not cur_guard and self._enable_equiv_cache:
+            if (
+                not cur_guard
+                and self._enable_equiv_cache
+                and not (self._enable_inspector_synth and hasattr(self._probe, "fetch_inspector_raw"))
+                and hasattr(self._probe, "capture_dhash")
+            ):
                 tv0 = time.perf_counter()
-                if hasattr(self._probe, "capture_local_guard"):
-                    cur_guard = self._probe.capture_local_guard(self._bundle, sig.win_id)
-                elif hasattr(self._probe, "capture_dhash"):
-                    cur_guard = self._probe.capture_dhash()
+                cur_guard = self._probe.capture_dhash()
                 self.stats.visual_ms_total += (time.perf_counter() - tv0) * 1000.0
             full_sig = ArkUIRuntimeSignal(
                 win_id=sig.win_id,

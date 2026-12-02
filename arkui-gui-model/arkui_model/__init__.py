@@ -1,5 +1,6 @@
 """Modular ArkUI GUI modeling, equivalence classes, and two-tier lazy observation."""
 
+from .inspector import IncrementalInspectorRefiner, parse_inspector_nodes
 from .lazy import ArkUIObservingDevice, LazyCacheStats
 from .runtime import (
     ArkUILightweightProbe,
@@ -35,6 +36,7 @@ __all__ = [
     "ArkUIRuntimeSignal",
     "ArkUIScene",
     "ArkUIWidget",
+    "IncrementalInspectorRefiner",
     "LazyCacheStats",
     "ShellArkUIProbe",
     "build_scene",

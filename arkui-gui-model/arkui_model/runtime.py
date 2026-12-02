@@ -306,7 +306,7 @@ class ShellArkUIProbe:
             f"echo '===ARKUI_SEP==='; "
             f"hidumper -s WindowManagerService -a '-w {wid} -overlay'"
         )
-        res = self._device.shell(cmd, timeout_s=10.0)
+        res = self._device.shell(cmd, timeout_s=3.0)
         if res.exit_code != 0 or "bundleName:" not in (res.output or ""):
             # Cached window ID may have changed (relaunch/new window): re-resolve once
             self._cached_wid.pop(target_bundle, None)
@@ -320,7 +320,7 @@ class ShellArkUIProbe:
                 f"echo '===ARKUI_SEP==='; "
                 f"hidumper -s WindowManagerService -a '-w {wid} -overlay'"
             )
-            res = self._device.shell(cmd, timeout_s=10.0)
+            res = self._device.shell(cmd, timeout_s=3.0)
             if res.exit_code != 0 or not res.output:
                 return ArkUIRuntimeSignal(win_id=wid, in_foreground=in_fg)
 
@@ -355,15 +355,20 @@ class ShellArkUIProbe:
             frame_dhash=dhash,
         )
 
-    def capture_local_guard(self, target_bundle: str, win_id: int | None = None) -> str:
-        """Fast (~72ms) on-device local widget feature hash via `hidumper -inspector` (zero screenshot transfer)."""
+    def fetch_inspector_raw(self, target_bundle: str, win_id: int | None = None) -> str:
+        """Fetch live ArkUI `-inspector` tree (~72ms median, includes exact bounds & flags)."""
         wid = win_id if win_id is not None else self._cached_wid.get(target_bundle)
         if wid is None:
             return ""
-        res = self._device.shell(f"hidumper -s WindowManagerService -a '-w {wid} -inspector'", timeout_s=10.0)
+        res = self._device.shell(f"hidumper -s WindowManagerService -a '-w {wid} -inspector'", timeout_s=4.0)
         if res.exit_code != 0 or not res.output:
             return ""
-        return hash_inspector_local_features(res.output)
+        return res.output
+
+    def capture_local_guard(self, target_bundle: str, win_id: int | None = None) -> str:
+        """Fast (~72ms) on-device local widget feature hash via `hidumper -inspector` (zero screenshot transfer)."""
+        raw = self.fetch_inspector_raw(target_bundle, win_id)
+        return hash_inspector_local_features(raw) if raw else ""
 
     def capture_dhash(self) -> str:
         try:

@@ -268,3 +268,102 @@ def test_two_tier_lazy_observing_device():
     assert "__arkui_runtime__" in r4.output
     assert hamming64("0000000000000000", "0000000000000001") == 1
     assert normalize_text("Time 12:34:56 (99 items)") == "Time #:#:# (# items)"
+
+
+def test_incremental_inspector_synthesis_and_legacy_refinement():
+    from arkui_model import IncrementalInspectorRefiner
+
+    insp_raw = """
+  |-> root childSize:1
+    | ID: 0
+    | top: 0.000000
+    | left: 0.000000
+    | width: 1080.000000
+    | height: 2340.000000
+    | visible: 1
+    |-> Navigation childSize:1
+      | ID: 5
+      | top: 0.000000
+      | left: 0.000000
+      | width: 1080.000000
+      | height: 2340.000000
+      | visible: 1
+      |-> Column childSize:2
+        | ID: 10
+        | top: 100.000000
+        | left: 40.000000
+        | width: 1000.000000
+        | height: 400.000000
+        | visible: 1
+        |-> Button childSize:0
+          | ID: 11
+          | compid: btn_submit
+          | text: Confirm
+          | top: 150.000000
+          | left: 60.000000
+          | width: 200.000000
+          | height: 80.000000
+          | visible: 1
+          | clickable: 1
+        |-> List childSize:0
+          | ID: 12
+          | top: 300.000000
+          | left: 40.000000
+          | width: 1000.000000
+          | height: 1500.000000
+          | visible: 1
+          | scrollable: 1
+"""
+    sig = ArkUIRuntimeSignal(
+        win_id=60,
+        router_stack=(ArkUIRouterPage(1, "Index", "pages/"),),
+        nav_destinations=('| [BookDetail]{ Visible? "Yes", Count: 42 }',),
+        ui_node_count=120,
+        tx_flags="[10,5]",
+    )
+    refiner = IncrementalInspectorRefiner()
+    doc, inter_cnt = refiner.synthesize(insp_raw, "com.legado.app", sig)
+    assert doc is not None
+    assert inter_cnt == 2
+    ws = doc["children"][0]
+    assert ws["attributes"]["bundleName"] == "com.legado.app"
+    assert ws["attributes"]["focused"] == "true"
+    assert "BookDetail" in ws["attributes"]["pagePath"]
+    assert ws["attributes"]["abilityName"] == "EntryAbility"
+
+    # Verify ArkUIObservingDevice L1 path skips uitest dumpLayout completely!
+    class _NeverDumpInner:
+        def __init__(self):
+            self.dump_calls = 0
+
+        def dump_layout(self) -> ShellResult:
+            self.dump_calls += 1
+            return ShellResult(exit_code=0, output="{}")
+
+    class _InspProbe:
+        def __init__(self):
+            self.n = 0
+
+        def probe(self, target_bundle: str, *, include_visual: bool = False):
+            self.n += 1
+            return ArkUIRuntimeSignal(
+                win_id=60,
+                in_foreground=True,
+                router_stack=(ArkUIRouterPage(1, "Index", "pages/"),),
+                nav_destinations=('| [BookDetail]{ Visible? "Yes", Count: 42 }',),
+                ui_node_count=120,
+                tx_flags="[10,5]" if self.n <= 2 else "[10,6]",
+            )
+
+        def fetch_inspector_raw(self, target_bundle: str, win_id: int | None = None) -> str:
+            return insp_raw
+
+    inner = _NeverDumpInner()
+    dev = ArkUIObservingDevice(inner, _InspProbe(), "com.legado.app")
+    r1 = dev.dump_layout()  # L1 direct inspector synthesis
+    r2 = dev.dump_layout()  # L0 exact txFlags hit
+    r3 = dev.dump_layout()  # L1 incremental inspector synthesis (new txFlags)
+    assert inner.dump_calls == 0  # ZERO uitest dumpLayout calls!
+    assert dev.stats.hits_inspector_synth == 2
+    assert dev.stats.hits_consecutive_tx == 1
+    assert "btn_submit" in r1.output and "btn_submit" in r2.output and "btn_submit" in r3.output
