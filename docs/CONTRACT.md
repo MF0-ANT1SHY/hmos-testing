@@ -12,7 +12,7 @@ Testing Tools SHALL depend only on Core contracts, Core data types, other Testin
 
 ## 3. Keep Core Minimal and Stable
 
-Core SHALL provide only: the Tool contract, the Parser Protocol and parsed data types, the semantic primitive contract, the device transport contract, standard errors, the single semantic-to-command mapping, a FakeDevice, and the conformance suite. Core SHALL NOT contain parser implementations, composite operations, waiting or polling policy, device acquisition or scheduling, provider loading, device-type branches, tool-specific logic, or Fleet logic. Any change to a primitive, a parsed data type, or the Tool contract is a major version change.
+Core SHALL provide only: the Tool contract, the Parser Protocol and parsed data types, the semantic primitive contract, the device transport contract, standard errors, the single semantic-to-command mapping, a FakeDevice, and the conformance suite. Core SHALL NOT contain parser implementations, composite operations, waiting or polling policy, device acquisition or scheduling, provider loading, device-type branches, tool-specific logic, or Fleet logic. Core starts at 0.3.0. While Core is on 0.x, any change to a primitive, a parsed data type, or the Tool contract SHALL increment the minor version (for example, 0.3 to 0.4). Patch releases are for compatible fixes only.
 
 ## 4. Preserve Device Equivalence
 
