@@ -38,3 +38,13 @@ When an implementation violates a contract, fix the implementation. Change a con
 
 For every change, inspect the affected code and confirm compliance with all applicable rules in this document. Core SHALL pass its unit tests against FakeDevice. Providers SHALL pass the Core conformance suite on a real target before release. Tools SHALL pass unit tests against FakeDevice and Core data types. End-to-end integration is the user's responsibility and is not a release gate for framework components. Do not remove tests, reduce coverage, or conceal failures to obtain a passing result. If compliance or verification is blocked, report the blocker. Do not report completion.
 
+## 10. Component index
+
+The contract version is the Python API version, not a pinned Git revision. The split components target the ranges below; an entry does not certify that a release has passed conformance.
+
+| Repository | Responsibility | Target Core API |
+|---|---|---|
+| `harmony-device-kit` | Publishes `testing_core` | 0.3.x |
+| `hmos-real-device`, `hmos-fleet` | Physical and virtual device transports | >=0.3,<0.4 |
+| `HarmonyEmulator` | Emulator images and guest behavior | No Python Core dependency |
+| `ape-hmos`, `ahafuzz-hmos`, `odin-hmos`, `fastbot2-hmos`, `sapienz-hmos`, `mole-hmos` | Independently released testing tools | >=0.3,<0.4 after migration |
