@@ -47,4 +47,4 @@ The contract version is the Python API version, not a pinned Git revision. The s
 | `harmony-device-kit` | Publishes `testing_core` | 0.3.x |
 | `hmos-real-device`, `hmos-fleet` | Physical and virtual device transports | >=0.3,<0.4 |
 | `HarmonyEmulator` | Emulator images and guest behavior | No Python Core dependency |
-| `ape-hmos`, `ahafuzz-hmos`, `odin-hmos`, `fastbot2-hmos`, `sapienz-hmos`, `mole-hmos` | Independently released testing tools | >=0.3,<0.4 after migration |
+| `ape-hmos`, `ahafuzz-hmos`, `odin-hmos`, `fastbot2-hmos`, `sapienz-hmos`, `mole-hmos` | Independently released testing tools | >=0.3,<0.4 |
