@@ -1,7 +1,7 @@
-"""Modular ArkUI GUI modeling, equivalence classes, and two-tier lazy observation."""
+"""Modular ArkUI GUI modeling, formal abstract interpretation (P1), and demand-driven observation (P2)."""
 
 from .inspector import IncrementalInspectorRefiner, parse_inspector_nodes
-from .lazy import ArkUIObservingDevice, LazyCacheStats
+from .lazy import ArkUIObservingDevice, LazyCacheStats, configure_observation
 from .runtime import (
     ArkUILightweightProbe,
     ArkUIRouterPage,
@@ -19,8 +19,14 @@ from .scene import (
     ARKUI_MODAL_TYPES,
     ARKUI_REPEAT_ITEM_TYPES,
     ARKUI_SCROLL_AXES,
+    AbstractState,
     ArkUIScene,
     ArkUIWidget,
+    OverlayDomain,
+    RouteDomain,
+    StructuralDomain,
+    _widen_repeat,
+    alpha_arkui,
     build_scene,
     build_scene_from_dict,
     normalize_text,
@@ -30,6 +36,7 @@ __all__ = [
     "ARKUI_MODAL_TYPES",
     "ARKUI_REPEAT_ITEM_TYPES",
     "ARKUI_SCROLL_AXES",
+    "AbstractState",
     "ArkUILightweightProbe",
     "ArkUIObservingDevice",
     "ArkUIRouterPage",
@@ -38,13 +45,21 @@ __all__ = [
     "ArkUIWidget",
     "IncrementalInspectorRefiner",
     "LazyCacheStats",
+    "OverlayDomain",
+    "RouteDomain",
     "ShellArkUIProbe",
+    "StructuralDomain",
+    "_widen_repeat",
+    "alpha_arkui",
     "build_scene",
     "build_scene_from_dict",
     "compute_dhash_from_bytes",
+    "configure_observation",
     "hamming64",
+    "hash_inspector_local_features",
     "normalize_text",
     "parse_frontend",
+    "parse_inspector_nodes",
     "parse_navigation",
     "parse_overlay",
     "parse_windows_for_bundle",

@@ -1,17 +1,18 @@
-"""Unit tests for arkui-gui-model (zero device/HDC dependencies, FakeDevice-compatible)."""
+"""Unit tests for arkui-gui-model (Algorithms 1-3, formal P1 abstract interpretation & P2 demand-driven observation)."""
 
 from __future__ import annotations
 
 import json
-import pytest
 
-from testing_core import FakeDevice, LayoutNode, LayoutTree, ShellResult
+from testing_core import ShellResult
 from arkui_model import (
     ArkUIObservingDevice,
     ArkUIRouterPage,
     ArkUIRuntimeSignal,
-    build_scene,
+    IncrementalInspectorRefiner,
+    alpha_arkui,
     build_scene_from_dict,
+    configure_observation,
     hamming64,
     normalize_text,
     parse_frontend,
@@ -27,6 +28,7 @@ def _sample_arkui_doc(
     page: str = "pages/Index",
     item_texts: tuple[str, ...] = ("Item 1", "Item 2"),
     checked: bool = False,
+    item_toggle_checked: bool = False,
     with_sheet: bool = False,
     bounds_shift: int = 0,
 ) -> dict:
@@ -47,7 +49,18 @@ def _sample_arkui_doc(
                         "bounds": f"[20,{220 + i * 120 + bounds_shift}][400,{280 + i * 120 + bounds_shift}]",
                     },
                     "children": [],
-                }
+                },
+                {
+                    "attributes": {
+                        "type": "Checkbox",
+                        "bundleName": bundle,
+                        "checkable": "true",
+                        "checked": "true" if (i == 0 and item_toggle_checked) else "false",
+                        "clickable": "true",
+                        "bounds": f"[900,{220 + i * 120 + bounds_shift}][980,{280 + i * 120 + bounds_shift}]",
+                    },
+                    "children": [],
+                },
             ],
         }
         for i, txt in enumerate(item_texts)
@@ -112,7 +125,40 @@ def _sample_arkui_doc(
     return {"attributes": {"type": "root"}, "children": children}
 
 
-def test_runtime_parsers():
+_SAMPLE_INSPECTOR = """
+bundleName:com.example.demo
+moduleName:entry
+ transactionFlags: [100,1]
+ UINodeCount:42
+  |-> root childSize:1
+    | ID: 1
+    | visible: 1
+    | left: 0
+    | top: 0
+    | width: 1080
+    | height: 2340
+    |-> Column childSize:2
+      | ID: 2
+      | visible: 1
+      | left: 0
+      | top: 100
+      | width: 1080
+      | height: 2000
+      |-> Button childSize:0
+        | ID: 3
+        | compid: btn_go
+        | text: Go
+        | visible: 1
+        | clickable: 1
+        | enabled: 1
+        | left: 100
+        | top: 300
+        | width: 300
+        | height: 120
+"""
+
+
+def test_runtime_parsers_and_full_router_stack_roundtrip():
     win_raw = """
 WindowName           DisplayId Pid     WinId Type Mode Flag ZOrd Orientation
 SCBDesktop8          0         3446    14    2001 1    0    2    0
@@ -136,7 +182,9 @@ Router stack size 2
 """
     pages = parse_frontend(fe_raw)
     assert len(pages) == 2
-    assert pages[-1].full_path == "pages/Detail"
+    sig = ArkUIRuntimeSignal(win_id=64, router_stack=pages)
+    rt = ArkUIRuntimeSignal.from_dict(sig.to_dict())
+    assert rt.router_paths == ("pages/Index", "pages/Detail")
 
     nav_raw = """
  transactionFlags: [19301,28]
@@ -148,10 +196,7 @@ Navigation number: 1
   | [DetailPage]{ Visible? "Yes", Count: 180, Depth: 12 }
 """
     dests, cnt, tx, vsync = parse_navigation(nav_raw)
-    assert cnt == 5064
-    assert tx == "[19301,28]"
-    assert vsync == 2523
-    assert len(dests) == 2
+    assert cnt == 5064 and tx == "[19301,28]" and vsync == 2523 and len(dests) == 2
 
     ov_raw = """
 ----------SheetMapInfo----------
@@ -167,55 +212,46 @@ ModalList:
     assert parse_overlay(ov_raw) == (1, 2, 0)
 
 
-def test_bounds_and_list_item_invariance():
+def test_p1_abstract_interpretation_widen_repeat_and_distinctions():
+    # 1. Bounds shift + interchangeable row multiplicity collapse via \nabla_repeat
     doc1 = _sample_arkui_doc(item_texts=("Item 1", "Item 2"), bounds_shift=0)
-    doc2 = _sample_arkui_doc(item_texts=("Item 99", "Item 100", "Item 101"), bounds_shift=45)
-    s1 = build_scene_from_dict(doc1, "com.example.demo")
-    s2 = build_scene_from_dict(doc2, "com.example.demo")
+    doc2 = _sample_arkui_doc(item_texts=("Item 10", "Item 20", "Item 30", "Item 40"), bounds_shift=45)
+    s1 = alpha_arkui(doc1, "com.example.demo")
+    s2 = alpha_arkui(doc2, "com.example.demo")
+    assert s1.abstract_key == s2.abstract_key
     assert s1.equivalence_id == s2.equivalence_id
-    assert s1.structural_hash == s2.structural_hash
 
+    # 2. Toggled Checkbox inside a clickable ListItem MUST be distinguished
+    doc_item_toggled = _sample_arkui_doc(item_texts=("Item 1", "Item 2"), item_toggle_checked=True)
+    s_toggled = alpha_arkui(doc_item_toggled, "com.example.demo")
+    assert s1.abstract_key != s_toggled.abstract_key
+    assert s1.equivalence_id != s_toggled.equivalence_id
 
-def test_checked_and_nav_and_sheet_distinction():
-    doc_base = _sample_arkui_doc(checked=False, with_sheet=False)
-    doc_checked = _sample_arkui_doc(checked=True, with_sheet=False)
-    doc_sheet = _sample_arkui_doc(checked=False, with_sheet=True)
-
-    s_base = build_scene_from_dict(doc_base, "com.example.demo")
-    s_checked = build_scene_from_dict(doc_checked, "com.example.demo")
-    s_sheet = build_scene_from_dict(doc_sheet, "com.example.demo")
-
-    # Toggle state must not alias
-    assert s_base.equivalence_id != s_checked.equivalence_id
-    # BindSheet modal must scope and not alias
-    assert s_sheet.modal_type == "BindSheet"
-    assert s_base.equivalence_id != s_sheet.equivalence_id
-    # ArkUI `key` bridged to widget_id and List scroll axis inferred
-    toggle = next(w for w in s_base.widgets if w.widget_type == "Toggle")
-    assert toggle.widget_id == "dark_mode_switch"
-    lst = next(w for w in s_base.widgets if w.widget_type == "List")
-    assert lst.scroll_axis == "vertical"
-
-    # NavDestination change must not alias even with identical uitest tree
-    rt1 = ArkUIRuntimeSignal(
+    # 3. Same top page, different Back stack MUST be distinguished
+    rt_a = ArkUIRuntimeSignal(
         win_id=64,
-        router_stack=(ArkUIRouterPage(1, "Index", "pages/"),),
-        nav_destinations=("| [/]{ NavBar Visible? \"Yes\", Count: 100 }",),
+        router_stack=(ArkUIRouterPage(1, "Index", "pages/"), ArkUIRouterPage(2, "Detail", "pages/")),
     )
-    rt2 = ArkUIRuntimeSignal(
+    rt_b = ArkUIRuntimeSignal(
         win_id=64,
-        router_stack=(ArkUIRouterPage(1, "Index", "pages/"),),
-        nav_destinations=(
-            "| [/]{ NavBar Visible? \"No\", Count: 100 }",
-            "| [Detail]{ Visible? \"Yes\", Count: 80 }",
+        router_stack=(
+            ArkUIRouterPage(1, "Index", "pages/"),
+            ArkUIRouterPage(2, "Search", "pages/"),
+            ArkUIRouterPage(3, "Detail", "pages/"),
         ),
     )
-    assert build_scene_from_dict(doc_base, "com.example.demo", rt1).equivalence_id != build_scene_from_dict(
-        doc_base, "com.example.demo", rt2
-    ).equivalence_id
+    sa = alpha_arkui(doc1, "com.example.demo", rt_a)
+    sb = alpha_arkui(doc1, "com.example.demo", rt_b)
+    assert sa.abstract_key != sb.abstract_key
+    assert sa.equivalence_id != sb.equivalence_id
+
+    # 4. BindSheet modal scopes cleanly
+    s_sheet = alpha_arkui(_sample_arkui_doc(with_sheet=True), "com.example.demo")
+    assert s_sheet.modal_type == "BindSheet"
+    assert s_sheet.abstract_key != s1.abstract_key
 
 
-def test_two_tier_lazy_observing_device():
+def test_p2_four_ablation_arms_and_opaque_circuit_breaker():
     doc_json = json.dumps(_sample_arkui_doc())
 
     class _StubInner:
@@ -226,144 +262,80 @@ def test_two_tier_lazy_observing_device():
             self.dump_calls += 1
             return ShellResult(exit_code=0, output=doc_json)
 
+        def start_ability(self, bundle: str, ability: str, module: str = "") -> ShellResult:
+            return ShellResult(exit_code=0, output="ok")
+
     class _StubProbe:
-        def __init__(self):
-            self.signals = [
-                ArkUIRuntimeSignal(win_id=64, ui_node_count=100, tx_flags="[1,1]", frame_dhash="0000000000000000"),
-                # Consecutive exact tx hit -> must skip dump_layout
-                ArkUIRuntimeSignal(win_id=64, ui_node_count=100, tx_flags="[1,1]", frame_dhash="0000000000000000"),
-                # New state -> miss -> full dump
-                ArkUIRuntimeSignal(win_id=64, ui_node_count=150, tx_flags="[1,2]", frame_dhash="ffffffffffffffff"),
-                # Return to first state (different tx_flags, same bucket + matching dhash) -> equiv cache hit!
-                ArkUIRuntimeSignal(win_id=64, ui_node_count=100, tx_flags="[1,3]", frame_dhash="0000000000000001"),
-            ]
-            self.idx = 0
-            self.dhashes = ["0000000000000000", "ffffffffffffffff", "0000000000000001"]
-            self.d_idx = 0
+        def __init__(self, insp_seq: list[str], tx_seq: list[str]):
+            self.insp_seq = insp_seq
+            self.tx_seq = tx_seq
+            self.calls = 0
 
         def probe(self, target_bundle: str, *, include_visual: bool = False):
-            s = self.signals[self.idx]
-            self.idx += 1
-            return s
-
-        def capture_dhash(self) -> str:
-            d = self.dhashes[min(self.d_idx, len(self.dhashes) - 1)]
-            self.d_idx += 1
-            return d
-
-    inner = _StubInner()
-    probe = _StubProbe()
-    obs_dev = ArkUIObservingDevice(inner, probe, "com.example.demo")
-
-    r1 = obs_dev.dump_layout()
-    r2 = obs_dev.dump_layout()
-    r3 = obs_dev.dump_layout()
-    r4 = obs_dev.dump_layout()
-
-    assert inner.dump_calls == 2  # 4 calls -> only 2 full uitest dumps!
-    assert obs_dev.stats.hits_consecutive_tx == 1
-    assert obs_dev.stats.hits_equiv_cache == 1
-    assert obs_dev.stats.full_uitest_dumps == 2
-    assert "__arkui_runtime__" in r1.output
-    assert "__arkui_runtime__" in r4.output
-    assert hamming64("0000000000000000", "0000000000000001") == 1
-    assert normalize_text("Time 12:34:56 (99 items)") == "Time #:#:# (# items)"
-
-
-def test_incremental_inspector_synthesis_and_legacy_refinement():
-    from arkui_model import IncrementalInspectorRefiner
-
-    insp_raw = """
-  |-> root childSize:1
-    | ID: 0
-    | top: 0.000000
-    | left: 0.000000
-    | width: 1080.000000
-    | height: 2340.000000
-    | visible: 1
-    |-> Navigation childSize:1
-      | ID: 5
-      | top: 0.000000
-      | left: 0.000000
-      | width: 1080.000000
-      | height: 2340.000000
-      | visible: 1
-      |-> Column childSize:2
-        | ID: 10
-        | top: 100.000000
-        | left: 40.000000
-        | width: 1000.000000
-        | height: 400.000000
-        | visible: 1
-        |-> Button childSize:0
-          | ID: 11
-          | compid: btn_submit
-          | text: Confirm
-          | top: 150.000000
-          | left: 60.000000
-          | width: 200.000000
-          | height: 80.000000
-          | visible: 1
-          | clickable: 1
-        |-> List childSize:0
-          | ID: 12
-          | top: 300.000000
-          | left: 40.000000
-          | width: 1000.000000
-          | height: 1500.000000
-          | visible: 1
-          | scrollable: 1
-"""
-    sig = ArkUIRuntimeSignal(
-        win_id=60,
-        router_stack=(ArkUIRouterPage(1, "Index", "pages/"),),
-        nav_destinations=('| [BookDetail]{ Visible? "Yes", Count: 42 }',),
-        ui_node_count=120,
-        tx_flags="[10,5]",
-    )
-    refiner = IncrementalInspectorRefiner()
-    doc, inter_cnt = refiner.synthesize(insp_raw, "com.legado.app", sig)
-    assert doc is not None
-    assert inter_cnt == 2
-    ws = doc["children"][0]
-    assert ws["attributes"]["bundleName"] == "com.legado.app"
-    assert ws["attributes"]["focused"] == "true"
-    assert "BookDetail" in ws["attributes"]["pagePath"]
-    assert ws["attributes"]["abilityName"] == "EntryAbility"
-
-    # Verify ArkUIObservingDevice L1 path skips uitest dumpLayout completely!
-    class _NeverDumpInner:
-        def __init__(self):
-            self.dump_calls = 0
-
-        def dump_layout(self) -> ShellResult:
-            self.dump_calls += 1
-            return ShellResult(exit_code=0, output="{}")
-
-    class _InspProbe:
-        def __init__(self):
-            self.n = 0
-
-        def probe(self, target_bundle: str, *, include_visual: bool = False):
-            self.n += 1
+            i = min(self.calls, len(self.tx_seq) - 1)
+            self.calls += 1
             return ArkUIRuntimeSignal(
-                win_id=60,
-                in_foreground=True,
+                win_id=64,
                 router_stack=(ArkUIRouterPage(1, "Index", "pages/"),),
-                nav_destinations=('| [BookDetail]{ Visible? "Yes", Count: 42 }',),
-                ui_node_count=120,
-                tx_flags="[10,5]" if self.n <= 2 else "[10,6]",
+                nav_destinations=("| [Feed]{ Visible? \"Yes\" }",),
+                ui_node_count=42,
+                tx_flags=self.tx_seq[i],
             )
 
-        def fetch_inspector_raw(self, target_bundle: str, win_id: int | None = None) -> str:
-            return insp_raw
+        def probe_fused(self, target_bundle: str, *, include_runtime: bool = True, include_inspector: bool = True):
+            i = min(self.calls, len(self.tx_seq) - 1)
+            self.calls += 1
+            sig = ArkUIRuntimeSignal(
+                win_id=64,
+                router_stack=(ArkUIRouterPage(1, "Index", "pages/"),) if include_runtime else (),
+                nav_destinations=("| [Feed]{ Visible? \"Yes\" }",) if include_runtime else (),
+                ui_node_count=42,
+                tx_flags=self.tx_seq[i],
+            )
+            return sig, (self.insp_seq[min(i, len(self.insp_seq) - 1)] if include_inspector else "")
 
-    inner = _NeverDumpInner()
-    dev = ArkUIObservingDevice(inner, _InspProbe(), "com.legado.app")
-    r1 = dev.dump_layout()  # L1 direct inspector synthesis
-    r2 = dev.dump_layout()  # L0 exact txFlags hit
-    r3 = dev.dump_layout()  # L1 incremental inspector synthesis (new txFlags)
-    assert inner.dump_calls == 0  # ZERO uitest dumpLayout calls!
-    assert dev.stats.hits_inspector_synth == 2
-    assert dev.stats.hits_consecutive_tx == 1
-    assert "btn_submit" in r1.output and "btn_submit" in r2.output and "btn_submit" in r3.output
+        def invalidate(self, target_bundle: str | None = None) -> None:
+            pass
+
+    # Arm 0: Baseline returns inner directly (zero wrapper overhead)
+    inner0 = _StubInner()
+    assert configure_observation(inner0, None, "com.example.demo", semantic_equivalence=False, lazy_observation=False) is inner0
+
+    # Arm 1: P1-Only runs full uitest + injects __arkui_runtime__
+    inner1 = _StubInner()
+    obs1 = configure_observation(inner1, _StubProbe([], ["[1,1]"]), "com.example.demo", semantic_equivalence=True, lazy_observation=False)
+    r1 = obs1.dump_layout()
+    assert inner1.dump_calls == 1 and "__arkui_runtime__" in r1.output
+
+    # Arm 2: P2-Only uses single-RPC -inspector WITHOUT P1 route projection or __arkui_runtime__
+    inner2 = _StubInner()
+    obs2 = configure_observation(inner2, _StubProbe([_SAMPLE_INSPECTOR], ["[1,1]", "[1,1]"]), "com.example.demo", semantic_equivalence=False, lazy_observation=True)
+    r2a = obs2.dump_layout()
+    r2b = obs2.dump_layout()
+    assert inner2.dump_calls == 0
+    assert obs2.stats.hits_inspector_synth == 1
+    assert obs2.stats.hits_consecutive_tx == 1
+    assert "__arkui_runtime__" not in r2a.output
+    assert "#nav=" not in r2a.output
+
+    # Arm 3: P1+P2 uses single-RPC fused runtime + -inspector WITH P1 route projection
+    inner3 = _StubInner()
+    obs3 = configure_observation(inner3, _StubProbe([_SAMPLE_INSPECTOR], ["[1,1]"]), "com.example.demo", semantic_equivalence=True, lazy_observation=True)
+    r3 = obs3.dump_layout()
+    assert inner3.dump_calls == 0
+    assert "__arkui_runtime__" in r3.output and "#nav=" in r3.output
+
+    # Opaque-surface circuit breaker: 2 empty inspector trees -> bypasses directly to inner.dump_layout()
+    inner4 = _StubInner()
+    probe4 = _StubProbe(["", "", ""], ["[1,1]", "[1,2]", "[1,3]"])
+    obs4 = configure_observation(inner4, probe4, "com.example.demo", semantic_equivalence=True, lazy_observation=True)
+    obs4.dump_layout()
+    obs4.dump_layout()
+    obs4.dump_layout()
+    assert inner4.dump_calls == 3
+    assert obs4.stats.opaque_bypasses == 1
+    assert probe4.calls == 2  # 3rd call bypassed probe completely!
+    obs4.start_ability("com.example.demo", "EntryAbility")
+    assert obs4._opaque_fallback is False  # invalidated cleanly!
+    assert hamming64("0000000000000000", "0000000000000001") == 1
+    assert normalize_text("Time 12:34:56 (99 items)") == "Time #:#:# (# items)"

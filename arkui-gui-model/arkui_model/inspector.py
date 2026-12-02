@@ -109,7 +109,7 @@ def _bool_str(val: str | None, default: bool = False) -> str:
 class IncrementalInspectorRefiner:
     """Incrementally synthesizes canonical refined `uitest`-format trees from `-inspector`."""
 
-    def __init__(self, *, screen_w: int = 1080, screen_h: int = 2340, max_repeat_items: int = 10) -> None:
+    def __init__(self, *, screen_w: int = 1080, screen_h: int = 2340, max_repeat_items: int | None = None) -> None:
         self._screen_w = screen_w
         self._screen_h = screen_h
         self._max_repeat = max_repeat_items
@@ -225,45 +225,46 @@ class IncrementalInspectorRefiner:
         target_bundle: str,
         signal: ArkUIRuntimeSignal | None = None,
         ability_name: str = "EntryAbility",
+        *,
+        semantic_refinement: bool = True,
     ) -> tuple[dict[str, Any] | None, int]:
-        """Convert raw `-inspector` output into a refined `uitest`-format dict.
+        """Convert raw `-inspector` output into a `uitest`-format dict.
 
-        Returns `(refined_doc, interactive_count)`. Returns `(None, 0)` if the
-        inspector tree has no usable target widgets (caller should fall back to `uitest`).
+        When `semantic_refinement=True` (P1+P2), projects declarative ArkUI Router stack +
+        NavDestination + Overlay into `pagePath` and scopes to top-most modal/sheet.
+        When `semantic_refinement=False` (P2-Only ablation), emits a plain `uitest`-equivalent
+        tree without P1 route projection or modal scoping.
         """
         roots = parse_inspector_nodes(inspector_raw)
         if not roots:
             return None, 0
 
-        # Canonical declarative ArkUI route projected into `pagePath` while preserving
-        # valid `abilityName` (so legacy activity-inventory checks in Fastbot2/APE pass!)
-        if signal is not None:
-            router_top = signal.router_top or "pages/Index"
+        if semantic_refinement and signal is not None:
+            r_stack = ">".join(signal.router_paths) if signal.router_paths else (signal.router_top or "pages/Index")
             nav_part = "|".join(signal.normalized_nav)
             ov_part = signal.overlay_key
             if nav_part or signal.overlay_sheets or signal.overlay_modals:
-                page_token = f"{router_top}#nav={nav_part}#ov={ov_part}"
+                page_token = f"{r_stack}#nav={nav_part}#ov={ov_part}"
             else:
-                page_token = router_top
+                page_token = r_stack
         else:
             page_token = "pages/Index"
         ability_token = ability_name
 
-        # Scope to top-most visible ArkUI modal/sheet if present
+        # Scope to top-most visible ArkUI modal/sheet ONLY when semantic_refinement=True (P1)
         modals: list[_RawInspNode] = []
+        if semantic_refinement:
+            def find_modals(n: _RawInspNode) -> None:
+                if _bool_str(n.attrs.get("visible"), True) == "false":
+                    return
+                if n.wtype in ARKUI_MODAL_TYPES and n.children:
+                    modals.append(n)
+                for c in n.children:
+                    find_modals(c)
 
-        def find_modals(n: _RawInspNode) -> None:
-            if _bool_str(n.attrs.get("visible"), True) == "false":
-                return
-            if n.wtype in ARKUI_MODAL_TYPES and n.children:
-                modals.append(n)
-            for c in n.children:
-                find_modals(c)
+            for r in roots:
+                find_modals(r)
 
-        for r in roots:
-            find_modals(r)
-
-        # Unwrap inspector's synthetic `root` wrapper so WindowScene directly holds UI subtrees
         if modals:
             entry_roots = [modals[-1]]
         elif len(roots) == 1 and roots[0].wtype.lower() == "root" and roots[0].children:
@@ -281,7 +282,7 @@ class IncrementalInspectorRefiner:
             children_out: list[dict[str, Any]] = []
             repeat_seen = 0
             for ch in n.children:
-                if ch.wtype in ARKUI_REPEAT_ITEM_TYPES:
+                if self._max_repeat is not None and ch.wtype in ARKUI_REPEAT_ITEM_TYPES:
                     repeat_seen += 1
                     if repeat_seen > self._max_repeat:
                         continue
@@ -302,7 +303,6 @@ class IncrementalInspectorRefiner:
             if is_inter:
                 interactive_count += 1
 
-            # Drop empty non-interactive leaf containers (reduces noise & speeds up legacy tools)
             if not children_out and not is_inter and not attrs["text"] and not attrs["id"] and not attrs["description"]:
                 return None
 
@@ -317,11 +317,9 @@ class IncrementalInspectorRefiner:
         if not converted_children or interactive_count == 0:
             return None, 0
 
-        # Bound cache size so long-running fuzzers stay memory-constant
         if len(self._node_cache) > 8192:
             self._node_cache.clear()
 
-        # Emit single canonical active foreground WindowScene root (compatible with all 6 tools!)
         win_scene: dict[str, Any] = {
             "attributes": {
                 "type": "WindowScene",
@@ -343,6 +341,6 @@ class IncrementalInspectorRefiner:
             },
             "children": [win_scene],
         }
-        if signal is not None:
+        if semantic_refinement and signal is not None:
             root_doc["__arkui_runtime__"] = signal.to_dict()
         return root_doc, interactive_count

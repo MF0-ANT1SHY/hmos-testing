@@ -143,8 +143,73 @@ class ArkUIWidget:
 
 
 @dataclass(frozen=True)
+class RouteDomain:
+    """R coordinate of product abstract domain \\hat{\\Sigma} = R x O x S."""
+
+    bundle: str
+    ability: str
+    router_stack: tuple[str, ...]
+    nav_destinations: tuple[str, ...]
+    known: bool = True
+
+    def canonical_tuple(self) -> tuple[Any, ...]:
+        return (self.bundle, self.ability, self.router_stack, self.nav_destinations, self.known)
+
+
+@dataclass(frozen=True)
+class OverlayDomain:
+    """O coordinate of product abstract domain \\hat{\\Sigma} = R x O x S."""
+
+    modal_type: str
+    sheets: int | None
+    modals: int | None
+    masks: int | None
+    known: bool = True
+
+    def canonical_tuple(self) -> tuple[Any, ...]:
+        return (self.modal_type, self.sheets, self.modals, self.masks, self.known)
+
+
+@dataclass(frozen=True)
+class StructuralDomain:
+    """S coordinate of product abstract domain \\hat{\\Sigma} = R x O x S with \\nabla_repeat."""
+
+    tokens: frozenset[str]
+    repeat_templates: frozenset[str]
+
+    def canonical_tuple(self) -> tuple[Any, ...]:
+        return (tuple(sorted(self.tokens)), tuple(sorted(self.repeat_templates)))
+
+
+@dataclass(frozen=True)
+class AbstractState:
+    """Element of product abstract domain \\hat{\\Sigma} = R x O x S (Algorithm 2: \\alpha_ArkUI)."""
+
+    route: RouteDomain
+    overlay: OverlayDomain
+    structure: StructuralDomain
+    complete: bool
+
+    def canonical_key(self) -> tuple[Any, ...]:
+        return (
+            self.route.canonical_tuple(),
+            self.overlay.canonical_tuple(),
+            self.structure.canonical_tuple(),
+            self.complete,
+        )
+
+
+def _widen_repeat(child_templates: list[str]) -> frozenset[str]:
+    """Local repeat widening \\nabla_repeat: collapse row multiplicity {1, 2, ...} -> Present per distinct template.
+
+    Never truncates distinct templates (preserves distinct action kinds, stable keys, or checked states).
+    """
+    return frozenset(f"REPEAT:{tpl}" for tpl in child_templates if tpl)
+
+
+@dataclass(frozen=True)
 class ArkUIScene:
-    """Unified ArkUI GUI model consumed by all 6 testing tools."""
+    """Unified ArkUI GUI model consumed by all 6 testing tools (Algorithm 2 output)."""
 
     bundle_name: str
     ability_name: str
@@ -158,6 +223,9 @@ class ArkUIScene:
     is_opaque_surface: bool
     runtime: ArkUIRuntimeSignal | None
     scoped_dict: dict[str, Any]
+    abstract_state: AbstractState | None = None
+    abstract_key: tuple[Any, ...] = ()
+    complete: bool = True
 
 
 def _select_active_scope(root_dict: dict[str, Any], target_bundle: str) -> tuple[dict[str, Any], str]:
@@ -232,6 +300,7 @@ def build_scene_from_dict(
     pages: list[str] = []
     abilities: list[str] = []
     tokens: set[str] = set()
+    all_repeat_templates: set[str] = set()
     semantic_count = 0
     has_opaque_surface = False
 
@@ -299,18 +368,22 @@ def build_scene_from_dict(
 
         is_repeat = wtype in ARKUI_REPEAT_ITEM_TYPES
         child_sigs: list[str] = []
-        repeat_templates: set[str] = set()
+        repeat_child_tpls: list[str] = []
         for ch in node.get("children") or []:
             cs = summarize(ch, b, p, a, depth + 1, inside_repeat or is_repeat)
             if not cs:
                 continue
             ch_type = str(((ch.get("attributes") or {}).get("type") or "")) if isinstance(ch, dict) else ""
             if ch_type in ARKUI_REPEAT_ITEM_TYPES:
-                repeat_templates.add(cs)
+                repeat_child_tpls.append(cs)
             else:
                 child_sigs.append(cs)
 
-        if b == target_bundle and (
+        # Apply \nabla_repeat at the parent container AFTER complete child summaries
+        if repeat_child_tpls:
+            all_repeat_templates.update(_widen_repeat(repeat_child_tpls))
+
+        is_semantic = b == target_bundle and (
             clickable
             or scrollable
             or checkable
@@ -318,33 +391,69 @@ def build_scene_from_dict(
             or wid
             or (ntxt and not inside_repeat)
             or wtype in ("Tabs", "TabBar", "Navigation", "NavDestination")
-        ):
+        )
+        if is_semantic:
             semantic_count += 1
             tok = w.stable_key
-            if not inside_repeat:
+            if not inside_repeat and not is_repeat:
                 tokens.add(tok)
+            if is_repeat:
+                # Include BOTH self flags AND nested child semantic states (e.g. Toggle inside clickable ListItem)
+                nested = ",".join(sorted(set(child_sigs)))
+                return f"{tok}({nested})" if nested else tok
             return tok
 
-        if repeat_templates:
-            for rt in sorted(repeat_templates)[:4]:
-                tokens.add(f"ITEM:{rt}")
         if is_repeat:
-            return f"{wtype}({','.join(sorted(set(child_sigs))[:4])})"
+            nested = ",".join(sorted(set(child_sigs)))
+            return f"{wtype}({nested})"
+        if child_sigs and inside_repeat:
+            return ",".join(sorted(set(child_sigs)))
         return ""
 
     summarize(scope_node, target_bundle if modal_type else "", "", "", 0, False)
 
-    ability_name = abilities[-1] if abilities else "EntryAbility"
-    page_path = (runtime.router_top if runtime and runtime.router_top else "") or (pages[-1] if pages else "pages/Index")
+    ability_name = abilities[-1] if abilities else ""
+    page_path = (runtime.router_top if runtime and runtime.router_top else "") or (pages[-1] if pages else "")
     is_opaque = has_opaque_surface and semantic_count <= 3
+
+    router_stack = runtime.router_paths if (runtime and runtime.router_paths) else ((page_path,) if page_path else ())
+    nav_dests = runtime.normalized_nav if runtime is not None else ()
+    route_domain = RouteDomain(
+        bundle=target_bundle,
+        ability=ability_name or "EntryAbility",
+        router_stack=router_stack,
+        nav_destinations=nav_dests,
+        known=bool(router_stack or nav_dests or ability_name),
+    )
+    overlay_domain = OverlayDomain(
+        modal_type=modal_type,
+        sheets=runtime.overlay_sheets if runtime is not None else None,
+        modals=runtime.overlay_modals if runtime is not None else None,
+        masks=runtime.overlay_masks if runtime is not None else None,
+        known=(runtime is not None) or bool(modal_type),
+    )
+    struct_domain = StructuralDomain(
+        tokens=frozenset(tokens),
+        repeat_templates=frozenset(all_repeat_templates),
+    )
+    complete = bool(widgets) and route_domain.known
+    abstract_state = AbstractState(
+        route=route_domain,
+        overlay=overlay_domain,
+        structure=struct_domain,
+        complete=complete,
+    )
+    abstract_key = abstract_state.canonical_key()
 
     # Canonical ArkUI route key (replaces Android Activity)
     if runtime is not None:
-        route_key = f"{ability_name}|{runtime.route_fingerprint}|modal={modal_type}"
+        route_key = f"{route_domain.ability}|{runtime.route_fingerprint}|modal={modal_type}"
     else:
-        route_key = f"{ability_name}|page={page_path}|modal={modal_type}"
+        route_key = f"{route_domain.ability}|page={page_path or 'unknown'}|modal={modal_type}"
 
-    struct_raw = f"page={page_path}|modal={modal_type}|" + "\n".join(sorted(tokens))
+    struct_raw = f"page={page_path}|modal={modal_type}|" + "\n".join(
+        sorted(tokens | all_repeat_templates)
+    )
     structural_hash = hashlib.sha1(struct_raw.encode("utf-8")).hexdigest()[:16]
 
     if is_opaque and runtime is not None and runtime.frame_dhash:
@@ -358,8 +467,8 @@ def build_scene_from_dict(
 
     return ArkUIScene(
         bundle_name=target_bundle,
-        ability_name=ability_name,
-        page_path=page_path,
+        ability_name=route_domain.ability,
+        page_path=page_path or "pages/Index",
         modal_type=modal_type,
         route_key=route_key,
         structural_hash=structural_hash,
@@ -369,7 +478,13 @@ def build_scene_from_dict(
         is_opaque_surface=is_opaque,
         runtime=runtime,
         scoped_dict=scoped_dict,
+        abstract_state=abstract_state,
+        abstract_key=abstract_key,
+        complete=complete,
     )
+
+
+alpha_arkui = build_scene_from_dict
 
 
 def build_scene(

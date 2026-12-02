@@ -52,6 +52,11 @@ class ArkUIRuntimeSignal:
     frame_dhash: str = ""
 
     @property
+    def router_paths(self) -> tuple[str, ...]:
+        """Full ordered Router stack paths (preserves Back-stack distinction)."""
+        return tuple(p.full_path for p in self.router_stack if p.full_path)
+
+    @property
     def router_top(self) -> str:
         return self.router_stack[-1].full_path if self.router_stack else ""
 
@@ -65,7 +70,8 @@ class ArkUIRuntimeSignal:
 
     @property
     def route_fingerprint(self) -> str:
-        return f"fe={self.router_top}|nav={'|'.join(self.normalized_nav)}|ov={self.overlay_key}"
+        r_stack = ">".join(self.router_paths) if self.router_paths else self.router_top
+        return f"fe={r_stack}|nav={'|'.join(self.normalized_nav)}|ov={self.overlay_key}"
 
     @property
     def exact_tx_fingerprint(self) -> str:
@@ -80,6 +86,10 @@ class ArkUIRuntimeSignal:
             "win_id": self.win_id,
             "in_foreground": self.in_foreground,
             "router_top": self.router_top,
+            "router_stack": [
+                {"index": p.index, "name": p.name, "path": p.path, "params": p.params, "components": p.components}
+                for p in self.router_stack
+            ],
             "router_depth": len(self.router_stack),
             "nav_destinations": list(self.nav_destinations),
             "overlay_sheets": self.overlay_sheets,
@@ -93,8 +103,22 @@ class ArkUIRuntimeSignal:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ArkUIRuntimeSignal:
-        top = str(data.get("router_top") or "")
-        pages = (ArkUIRouterPage(index=1, name=top),) if top else ()
+        raw_stack = data.get("router_stack")
+        if isinstance(raw_stack, list) and raw_stack:
+            pages = tuple(
+                ArkUIRouterPage(
+                    index=int(p.get("index", idx + 1)),
+                    name=str(p.get("name") or ""),
+                    path=str(p.get("path") or ""),
+                    params=str(p.get("params") or ""),
+                    components=int(p.get("components") or 0),
+                )
+                for idx, p in enumerate(raw_stack)
+                if isinstance(p, dict)
+            )
+        else:
+            top = str(data.get("router_top") or "")
+            pages = (ArkUIRouterPage(index=1, name=top),) if top else ()
         return cls(
             win_id=data.get("win_id"),
             in_foreground=bool(data.get("in_foreground", True)),
@@ -308,21 +332,8 @@ class ShellArkUIProbe:
         )
         res = self._device.shell(cmd, timeout_s=3.0)
         if res.exit_code != 0 or "bundleName:" not in (res.output or ""):
-            # Cached window ID may have changed (relaunch/new window): re-resolve once
             self._cached_wid.pop(target_bundle, None)
-            wid, in_fg = self._resolve_wid(target_bundle)
-            if wid is None:
-                return ArkUIRuntimeSignal(win_id=None, in_foreground=in_fg)
-            cmd = (
-                f"hidumper -s WindowManagerService -a '-w {wid} -frontend'; "
-                f"echo '===ARKUI_SEP==='; "
-                f"hidumper -s WindowManagerService -a '-w {wid} -navigation'; "
-                f"echo '===ARKUI_SEP==='; "
-                f"hidumper -s WindowManagerService -a '-w {wid} -overlay'"
-            )
-            res = self._device.shell(cmd, timeout_s=3.0)
-            if res.exit_code != 0 or not res.output:
-                return ArkUIRuntimeSignal(win_id=wid, in_foreground=in_fg)
+            return None
 
         parts = res.output.split("===ARKUI_SEP===")
         fe_raw = parts[0] if len(parts) > 0 else ""
@@ -354,6 +365,96 @@ class ShellArkUIProbe:
             vsync_id=vsync,
             frame_dhash=dhash,
         )
+
+    def invalidate(self, target_bundle: str | None = None) -> None:
+        if target_bundle is None:
+            self._cached_wid.clear()
+        else:
+            self._cached_wid.pop(target_bundle, None)
+
+    def probe_fused(
+        self,
+        target_bundle: str,
+        *,
+        include_runtime: bool = True,
+        include_inspector: bool = True,
+    ) -> tuple[ArkUIRuntimeSignal | None, str]:
+        """Single-RPC fused acquisition of ArkUI runtime evidence and/or `-inspector` tree.
+
+        - P2-Only (`include_runtime=False, include_inspector=True`): 1 RPC (~72-88ms)
+        - P1+P2   (`include_runtime=True,  include_inspector=True`): 1 RPC (~180-220ms)
+        - P1-Only (`include_runtime=True,  include_inspector=False`): 1 RPC (~130ms)
+        Never performs implicit in-call retries on failure; invalidates cached wid for next step.
+        """
+        wid = self._cached_wid.get(target_bundle)
+        in_fg = True
+        if wid is None:
+            wid, in_fg = self._resolve_wid(target_bundle)
+            if wid is None:
+                return ArkUIRuntimeSignal(win_id=None, in_foreground=in_fg), ""
+
+        cmds: list[str] = []
+        if include_runtime:
+            cmds.append(f"hidumper -s WindowManagerService -a '-w {wid} -frontend'")
+            cmds.append(f"hidumper -s WindowManagerService -a '-w {wid} -navigation'")
+            cmds.append(f"hidumper -s WindowManagerService -a '-w {wid} -overlay'")
+        if include_inspector:
+            cmds.append(f"hidumper -s WindowManagerService -a '-w {wid} -inspector'")
+        if not cmds:
+            return ArkUIRuntimeSignal(win_id=wid, in_foreground=in_fg), ""
+
+        joined = "; echo '===ARKUI_SEP==='; ".join(cmds)
+        res = self._device.shell(joined, timeout_s=5.0)
+        if res.exit_code != 0 or not (res.output or "").strip():
+            self._cached_wid.pop(target_bundle, None)
+            return None, ""
+
+        parts = res.output.split("===ARKUI_SEP===")
+        idx = 0
+        fe_raw = nav_raw = ov_raw = insp_raw = ""
+        if include_runtime:
+            fe_raw = parts[idx] if idx < len(parts) else ""
+            nav_raw = parts[idx + 1] if idx + 1 < len(parts) else ""
+            ov_raw = parts[idx + 2] if idx + 2 < len(parts) else ""
+            idx += 3
+        if include_inspector:
+            insp_raw = parts[idx] if idx < len(parts) else ""
+
+        header_src = fe_raw or insp_raw
+        if "bundleName:" not in header_src and "|->" not in insp_raw:
+            self._cached_wid.pop(target_bundle, None)
+            return None, ""
+        if "IsVisible: false" in header_src:
+            in_fg = False
+
+        if include_runtime:
+            pages = parse_frontend(fe_raw)
+            nav_dests, ui_cnt, tx_flags, vsync = parse_navigation(nav_raw)
+            sheets, modals, masks = parse_overlay(ov_raw)
+            sig = ArkUIRuntimeSignal(
+                win_id=wid,
+                in_foreground=in_fg,
+                router_stack=pages,
+                nav_destinations=nav_dests,
+                overlay_sheets=sheets,
+                overlay_modals=modals,
+                overlay_masks=masks,
+                ui_node_count=ui_cnt,
+                tx_flags=tx_flags,
+                vsync_id=vsync,
+                frame_dhash="",
+            )
+        else:
+            # Extract minimal txFlags / UINodeCount from inspector header if present
+            _, ui_cnt, tx_flags, vsync = parse_navigation(insp_raw[:1500])
+            sig = ArkUIRuntimeSignal(
+                win_id=wid,
+                in_foreground=in_fg,
+                ui_node_count=ui_cnt,
+                tx_flags=tx_flags,
+                vsync_id=vsync,
+            )
+        return sig, insp_raw
 
     def fetch_inspector_raw(self, target_bundle: str, win_id: int | None = None) -> str:
         """Fetch live ArkUI `-inspector` tree (~72ms median, includes exact bounds & flags)."""
