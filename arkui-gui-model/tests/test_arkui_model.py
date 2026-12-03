@@ -395,7 +395,7 @@ rmdir "$READY/active"
     for section, output in outputs.items():
         (tmp_path / section).write_text(output)
 
-    def observe(name, failing_section=""):
+    def observe(name, failing_section="", headerless=False):
         ready = tmp_path / name
         ready.mkdir()
         device = Mock()
@@ -419,7 +419,7 @@ rmdir "$READY/active"
             signal, inspector = probe.probe_fused(_BUNDLE, include_runtime=arm == "p1_p2")
         device.shell.assert_called_once()
         order = (ready / "order").read_text().splitlines()
-        assert order == ([failing_section] if failing_section else list(sections))
+        assert order == ([sections[0]] if failing_section or headerless else list(sections))
         return signal, inspector
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -431,6 +431,9 @@ rmdir "$READY/active"
             if "navigation" in sections:
                 assert sig.nav_destinations == ("| [Detail]{ Visible? Yes }",)
     assert observe("failed", sections[0]) == (None, "")
+    # Actual WMS response at timeout: rc=0, with no ArkUI owner or payload.
+    (tmp_path / sections[0]).write_text("WinId: 64\nParentWindowId: 0\n")
+    assert observe("headerless", headerless=True) == (None, "")
 
 
 @pytest.mark.parametrize("foreign", [

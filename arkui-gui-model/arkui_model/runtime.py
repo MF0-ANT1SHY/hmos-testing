@@ -325,7 +325,17 @@ def _dump_command(sections: list[str]) -> str:
     for i, section in enumerate(sections):
         if i:
             commands.append(f"printf '\\n%s\\n' '{_SECTION_SEPARATOR}'")
-        commands.append(f'hidumper -s WindowManagerService -a "-w $wid -{section}" || exit 1')
+        read = f'hidumper -s WindowManagerService -a "-w $wid -{section}"'
+        if i == len(sections) - 1:
+            commands.append(f"{read} || exit 1")
+        else:
+            # A WMS timeout returns success with only a partial header (ending
+            # at ParentWindowId). Further window requests cannot fix that sample.
+            commands.extend((
+                f"section=$({read}) || exit 1",
+                'case "$section" in *bundleName:*) ;; *) exit 1;; esac',
+                "printf '%s\\n' \"$section\"",
+            ))
     return "\n".join(commands)
 
 
