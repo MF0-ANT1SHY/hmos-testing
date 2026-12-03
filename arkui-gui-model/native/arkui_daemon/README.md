@@ -30,7 +30,7 @@ because ArkUI shares their reply channel.
 | Operation | Request / result |
 | --- | --- |
 | `ping` | Returns `"pong"`. |
-| `probe_fused` | `bundle`, `include_runtime`, `include_inspector`; returns `win_id, in_foreground, fe_raw, nav_raw, ov_raw, insp_raw`. WMS SA 4606 writes directly to a memfd. |
+| `probe_fused` | `bundle`, `include_runtime`, `include_inspector`; returns `win_id, in_foreground, fe_raw, nav_raw, ov_raw, insp_raw`. WMS SA 4606 writes directly to a memfd. For inspector reads, `window` supplies the matched accessibility root’s physical page, ability and visible pixel rectangle. A mismatched focus or nonrectangular occlusion requires a full layout. |
 | `dump_layout`, `display_size` | Returns the usual UiTest tree or the default display's pixel dimensions. Accessibility IPC stays connected while a UI client is present. |
 | `input` | `action` contains `kind` and the coordinates, velocity, text or key tokens for the action. Click, long click, swipe, key, back and text use UiTest's native driver in-process. |
 | `windows` | Returns the WMS table; optional `bundle` adds live target PID information. |

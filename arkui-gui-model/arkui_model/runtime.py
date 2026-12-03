@@ -50,6 +50,10 @@ class ArkUIRuntimeSignal:
     tx_flags: str = ""
     vsync_id: int | None = None
     frame_dhash: str = ""
+    # Physical window facts from the accessibility root (also available to P2-only).
+    viewport: tuple[int, int, int, int] | None = None
+    physical_page: str = ""
+    physical_ability: str = ""
 
     @property
     def router_paths(self) -> tuple[str, ...]:

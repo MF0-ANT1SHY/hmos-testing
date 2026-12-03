@@ -666,3 +666,42 @@ def test_flutter_virtual_buttons_do_not_reenable_the_native_inspector():
     obs.dump_layout()
     obs.dump_layout()
     assert (probe.probe_fused.call_count, obs.stats.opaque_bypasses) == (2, 2)
+
+
+@pytest.mark.parametrize("semantic", [False, True])
+def test_embedded_accessibility_tree_uses_full_layout_then_resumes(semantic):
+    raw = _SAMPLE_INSPECTOR + """
+    |-> ModalPage childSize:1
+      | width: 1080
+      | height: 2340
+      |-> UIExtensionComponent childSize:1
+        | width: 1080
+        | height: 2340
+        | childTree: 1
+        |-> UIExtensionSurface childSize:0
+          | width: 1080
+          | height: 2340
+"""
+    sig = ArkUIRuntimeSignal(win_id=30)
+    inner, probe = Mock(), Mock()
+    full = _sample_arkui_doc(item_texts=("Deny", "Allow"))
+    inner.dump_layout.return_value = ShellResult(0, json.dumps(full))
+    probe.probe_fused.side_effect = [(sig, raw), (sig, _SAMPLE_INSPECTOR)]
+    obs = configure_observation(inner, probe, _BUNDLE, semantic_equivalence=semantic)
+    assert "Deny" in obs.dump_layout().output
+    obs.perform_input(InputAction(InputKind.CLICK, 443, 1246))
+    assert "btn_go" in obs.dump_layout().output
+    assert (obs.stats.full_uitest_dumps, obs.stats.hits_inspector_synth) == (1, 1)
+
+
+def test_physical_page_and_visible_scroll_bounds_in_p2_only():
+    sig = ArkUIRuntimeSignal(viewport=(0, 39, 1080, 2340), physical_ability="Reader", physical_page="pages/Settings")
+    raw = (_SAMPLE_INSPECTOR.replace("|-> Column", "|-> Scroll").replace("height: 2000", "height: 250")
+           .replace("left: 100\n", "left: 100.8\n").replace("width: 300\n", "width: 300.7\n"))
+    doc, _ = IncrementalInspectorRefiner().synthesize(raw, _BUNDLE, sig, semantic_refinement=False)
+    assert "__arkui_runtime__" not in doc
+    window, = doc["children"]
+    assert window["attributes"]["bounds"] == "[0,39][1080,2340]"
+    assert window["attributes"]["pagePath"] == "pages/Settings"
+    button = window["children"][0]["children"][0]["attributes"]
+    assert (button["abilityName"], button["bounds"]) == ("Reader", "[100,300][401,350]")

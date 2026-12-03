@@ -125,6 +125,7 @@ class UiLease
             int user = testserver::TestServerClient::GetInstance().GetUserIdByDisplayId(0);
             if (user >= 0)
                 ctrl->SetActiveUser(user);
+            controller_ = ctrl.get();
             UiDriver::RegisterController(std::move(ctrl));
         }
         ++users_;
@@ -134,12 +135,43 @@ class UiLease
     ~UiLease()
     {
         std::lock_guard lock(uiLock);
-        if (held_ && --users_ == 0)
+        if (held_ && --users_ == 0) {
+            controller_ = nullptr;
             UiDriver::RegisterController(nullptr);
+        }
+    }
+
+    // Read physical page and touchable window bounds, not the widget tree.
+    // This also checks WMS ownership against accessibility after the WMS read.
+    json inspectorWindow(int id, const std::string &bundle)
+    {
+        acquire();
+        std::lock_guard lock(uiLock);
+        std::map<int32_t, std::vector<Window>> windows;
+        controller_->GetUiWindows(windows, 0, true, true);
+        for (const auto &win : windows[0]) {
+            if (win.id_ != id || win.bundleName_ != bundle || !win.focused_)
+                continue;
+            const auto &b = win.bounds_;
+            for (const auto &cover : win.invisibleBoundsVec_) {
+                // A floating occluder cannot be represented by one viewport.
+                bool edgeX = cover.left_ <= b.left_ || cover.right_ >= b.right_;
+                bool edgeY = cover.top_ <= b.top_ || cover.bottom_ >= b.bottom_;
+                bool fullX = cover.left_ <= b.left_ && cover.right_ >= b.right_;
+                bool fullY = cover.top_ <= b.top_ && cover.bottom_ >= b.bottom_;
+                if (!(fullX && edgeY) && !(fullY && edgeX))
+                    return nullptr;
+            }
+            const auto &v = win.visibleBounds_;
+            return {{"viewport", {v.left_, v.top_, v.right_, v.bottom_}},
+                    {"page", win.pagePath_}, {"ability", win.abilityName_}};
+        }
+        return nullptr;
     }
 
   private:
     bool held_ = false;
+    inline static SysUiController *controller_ = nullptr; // owned by UiDriver while leased
     inline static unsigned users_ = 0;
 };
 
@@ -336,8 +368,15 @@ json dispatch(const json &q, UiLease &lease)
     std::string op = q.at("op");
     if (op == "ping")
         return "pong";
-    if (op == "probe_fused")
-        return probe(q);
+    if (op == "probe_fused") {
+        auto result = probe(q);
+        if (q.value("include_inspector", true) && result.at("in_foreground").get<bool>()) {
+            result["window"] = lease.inspectorWindow(result.at("win_id"), q.at("bundle"));
+            if (result["window"].is_null())
+                result["in_foreground"] = false;
+        }
+        return result;
+    }
     if (op == "windows")
         return windows(q.value("bundle", std::string()));
     if (op == "display_size" || op == "dump_layout" || op == "input")

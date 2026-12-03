@@ -253,7 +253,7 @@ class ArkUIObservingDevice:
                 return self._finish_full(res, None)
             return res
 
-        same_runtime = not self._semantic or sig == self.latest_signal
+        same_runtime = sig == self.latest_signal
         self._record_signal(sig)
         if (
             not self._dirty_after_input
@@ -269,7 +269,7 @@ class ArkUIObservingDevice:
 
         ts0 = time.perf_counter()
         refined_doc, inter_cnt = self._refiner.synthesize(
-            insp_raw, self._bundle, sig if self._semantic else None,
+            insp_raw, self._bundle, sig,
             semantic_refinement=self._semantic,
         )
         self.stats.synth_ms_total += (time.perf_counter() - ts0) * 1000

@@ -15,6 +15,7 @@ unconsciously from:
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -69,6 +70,7 @@ def parse_inspector_nodes(raw: str) -> list[_RawInspNode]:
                     "pagePath",
                     "ID",
                     "compid",
+                    "childTree",
                     "text",
                     "accessibilityText",
                     "top",
@@ -90,11 +92,12 @@ def parse_inspector_nodes(raw: str) -> list[_RawInspNode]:
     return roots
 
 
-def _float_int(val: str | None) -> int:
+def _coordinate(val: str | None) -> float:
     if not val:
         return 0
     try:
-        return int(round(float(val)))
+        value = float(val)
+        return value if math.isfinite(value) else 0
     except ValueError:
         return 0
 
@@ -129,15 +132,16 @@ class IncrementalInspectorRefiner:
         bundle: str,
         page_token: str,
         ability_token: str,
+        viewport: tuple[int, int, int, int],
     ) -> tuple[dict[str, str] | None, tuple[int, int, int, int] | None]:
         a = node.attrs
         if _bool_str(a.get("visible"), True) == "false":
             return None, None
 
-        left = _float_int(a.get("left"))
-        top = _float_int(a.get("top"))
-        width = _float_int(a.get("width"))
-        height = _float_int(a.get("height"))
+        left = _coordinate(a.get("left"))
+        top = _coordinate(a.get("top"))
+        width = _coordinate(a.get("width"))
+        height = _coordinate(a.get("height"))
         if width <= 0 or height <= 0:
             # Keep structural containers that have children even if width/height is 0
             if not node.children and node.wtype not in ARKUI_MODAL_TYPES:
@@ -145,10 +149,12 @@ class IncrementalInspectorRefiner:
             bounds = None
             bounds_str = "[0,0][0,0]"
         else:
-            x1 = max(0, min(self._screen_w, left))
-            y1 = max(0, min(self._screen_h, top))
-            x2 = max(x1, min(self._screen_w, left + width))
-            y2 = max(y1, min(self._screen_h, top + height))
+            # The inspector already includes the window offset. Like accessibility,
+            # truncate the two endpoints independently, then clip in physical pixels.
+            x1 = max(viewport[0], int(left))
+            y1 = max(viewport[1], int(top))
+            x2 = min(viewport[2], int(left + width))
+            y2 = min(viewport[3], int(top + height))
             if x2 <= x1 or y2 <= y1:
                 if not node.children and node.wtype not in ARKUI_MODAL_TYPES:
                     return None, None
@@ -192,7 +198,7 @@ class IncrementalInspectorRefiner:
         enabled = _bool_str(a.get("enabled"), True)
         focused = _bool_str(a.get("focused"), False)
         editable = "true" if wtype in ARKUI_EDITABLE_TYPES else "false"
-        scrollable = "true" if (_bool_str(a.get("scrollable"), False) == "true" or wtype in ARKUI_SCROLL_AXES) else "false"
+        scrollable = _bool_str(a.get("scrollable"), wtype in ARKUI_SCROLL_AXES)
 
         attrs: dict[str, str] = {
             "type": wtype,
@@ -249,20 +255,37 @@ class IncrementalInspectorRefiner:
         if not page_token and semantic_refinement and signal:
             page_token = signal.router_top
 
+        viewport = (0, 0, self._screen_w, self._screen_h)
+        if signal and signal.viewport is not None:
+            viewport = signal.viewport
+            ability_token = signal.physical_ability
+            page_token = signal.physical_page
         interactive_count = 0
+        has_external_tree = False
         modal_counts: dict[int, int] = {}
 
-        def convert(n: _RawInspNode, owner: str, page: str, ability: str, enabled: bool) -> dict[str, Any] | None:
-            nonlocal interactive_count
+        def convert(n: _RawInspNode, owner: str, page: str, ability: str, enabled: bool,
+                    clip: tuple[int, int, int, int]) -> dict[str, Any] | None:
+            nonlocal interactive_count, has_external_tree
             owner = n.attrs.get("bundleName") or owner
             page = n.attrs.get("pagePath") or page
             ability = n.attrs.get("abilityName") or ability
-            attrs, bounds = self._build_node_attrs(n, owner, page, ability)
+            attrs, bounds = self._build_node_attrs(n, owner, page, ability, clip)
             if attrs is None:
                 return None
 
+            # The inspector sees the hosting surface, not controls inside the
+            # other process (e.g. an embedded notification permission dialog).
+            if bounds and (n.wtype == "UIExtensionComponent" or n.attrs.get("childTree", "-1") != "-1"):
+                has_external_tree = True
             before = interactive_count
             enabled = enabled and attrs["enabled"] == "true"
+            # These containers clip scrolling content; a row beneath the bottom
+            # edge is not a tap target even if it still intersects the display.
+            if n.wtype in ("Scroll", "List", "Grid", "WaterFlow", "Swiper"):
+                if bounds is None:
+                    return None
+                clip = bounds
             children_out: list[dict[str, Any]] = []
             repeat_seen = 0
             for ch in n.children:
@@ -270,7 +293,7 @@ class IncrementalInspectorRefiner:
                     repeat_seen += 1
                     if repeat_seen > self._max_repeat:
                         continue
-                conv = convert(ch, owner, page, ability, enabled)
+                conv = convert(ch, owner, page, ability, enabled, clip)
                 if conv is not None:
                     children_out.append(conv)
 
@@ -288,8 +311,7 @@ class IncrementalInspectorRefiner:
             if is_inter:
                 interactive_count += 1
 
-            if (n.wtype not in ARKUI_MODAL_TYPES and not children_out and not is_inter
-                    and not (attrs["text"] or attrs["id"] or attrs["description"])):
+            if bounds is None and not children_out and n.wtype not in ARKUI_MODAL_TYPES:
                 return None
 
             node = {"attributes": attrs, "children": children_out}
@@ -299,7 +321,7 @@ class IncrementalInspectorRefiner:
 
         converted_children = []
         for r in roots:
-            node = convert(r, target_bundle, page_token, ability_token, True)
+            node = convert(r, target_bundle, page_token, ability_token, True, viewport)
             if node is None:
                 continue
             if len(roots) == 1 and r.wtype.lower() == "root":
@@ -309,7 +331,7 @@ class IncrementalInspectorRefiner:
             else:
                 converted_children.append(node)
 
-        if not converted_children or interactive_count == 0:
+        if has_external_tree or not converted_children or interactive_count == 0:
             return None, 0
 
         if len(self._node_cache) > 8192:
@@ -325,7 +347,7 @@ class IncrementalInspectorRefiner:
                 "enabled": "true",
                 "focused": "true",
                 "windowFocused": "true",
-                "bounds": f"[0,0][{self._screen_w},{self._screen_h}]",
+                "bounds": f"[{viewport[0]},{viewport[1]}][{viewport[2]},{viewport[3]}]",
             },
             "children": converted_children,
         }

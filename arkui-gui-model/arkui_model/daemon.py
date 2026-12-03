@@ -80,7 +80,12 @@ class DaemonArkUIProbe(ShellArkUIProbe):
             parts.update(frontend=raw["fe_raw"], navigation=raw["nav_raw"], overlay=raw["ov_raw"])
         if include_inspector:
             parts["inspector"] = raw["insp_raw"]
-        return signal_from_sections(target_bundle, raw["win_id"], parts, include_runtime)
+        signal, inspector = signal_from_sections(target_bundle, raw["win_id"], parts, include_runtime)
+        if signal is not None and include_inspector:
+            window = raw["window"]
+            signal = replace(signal, viewport=tuple(window["viewport"]), physical_page=window["page"],
+                             physical_ability=window["ability"])
+        return signal, inspector
 
 
 class DaemonTransport:
