@@ -3,13 +3,13 @@
 @@ -16,6 +16,7 @@
  #ifndef SYSTEM_UI_CONTROLLER_H
  #define SYSTEM_UI_CONTROLLER_H
- 
+
 +#include <atomic>
  #include "ui_controller.h"
- 
+
  namespace OHOS::uitest {
 @@ -105,7 +106,7 @@
- 
+
      private:
          void  InjectMouseEvent(const MouseEvent &event) const;
 -        bool connected_ = false;
@@ -21,26 +21,26 @@
 +++ system_ui_controller.cpp
 @@ -87,6 +87,7 @@
          void RegisterUiEventListener(shared_ptr<UiEventListener> listerner);
- 
+
      private:
 +        mutex callbackMutex_;
          function<void()> onConnectCallback_ = nullptr;
          function<void()> onDisConnectCallback_ = nullptr;
          atomic<uint64_t> lastEventMillis_ = 0;
 @@ -234,16 +235,19 @@
- 
+
      void UiEventMonitor::SetOnAbilityConnectCallback(function<void()> onConnectCb)
      {
 +        lock_guard<mutex> lock(callbackMutex_);
          onConnectCallback_ = std::move(onConnectCb);
      }
- 
+
      void UiEventMonitor::SetOnAbilityDisConnectCallback(function<void()> onDisConnectCb)
      {
 +        lock_guard<mutex> lock(callbackMutex_);
          onDisConnectCallback_ = std::move(onDisConnectCb);
      }
- 
+
      void UiEventMonitor::OnAbilityConnected()
      {
 +        lock_guard<mutex> lock(callbackMutex_);
@@ -48,7 +48,7 @@
              onConnectCallback_();
          }
 @@ -251,6 +255,7 @@
- 
+
      void UiEventMonitor::OnAbilityDisconnected()
      {
 +        lock_guard<mutex> lock(callbackMutex_);
@@ -61,12 +61,12 @@
          DisConnectFromSysAbility();
 +        g_monitorInstance_->SetOnAbilityDisConnectCallback(nullptr);
      }
- 
+
      bool SysUiController::Initialize(ApiCallErr &error)
 @@ -1149,17 +1155,36 @@
          return true;
      }
- 
+
 +    // The accessibility service can notify before wait starts or after it times out.
 +    // Each registered callback owns its own signal until the monitor replaces it.
 +    struct AbilitySignal {

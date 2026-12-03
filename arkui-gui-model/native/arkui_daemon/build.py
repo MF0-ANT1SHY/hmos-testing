@@ -65,7 +65,7 @@ def link_input(path):
 server = Path("../../test/testfwk/arkxtest/uitest/server")
 for filename in ("system_ui_controller.h", "system_ui_controller.cpp"):
     shutil.copyfile(server / filename, dest / filename)
-run(["patch", "--batch", "--no-backup-if-mismatch", "-d", dest,
+run(["patch", "--batch", "--fuzz=0", "--no-backup-if-mismatch", "-d", dest,
      "-p0", "-i", here / "accessibility-lifetime.patch"])
 objects = []
 for source in (here / "daemon.cpp", dest / "system_ui_controller.cpp"):
