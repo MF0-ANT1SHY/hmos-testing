@@ -81,8 +81,7 @@ json probe(const json &q)
     std::smatch m;
     json result = {{"win_id", nullptr}, {"in_foreground", false}, {"fe_raw", ""},
                    {"nav_raw", ""},     {"ov_raw", ""},           {"insp_raw", ""}};
-    if ((!q.value("include_runtime", true) && !q.value("include_inspector", true)) ||
-        !std::regex_search(windows, m, focus))
+    if (!std::regex_search(windows, m, focus))
         return result;
     std::string id = m[1], bundle = q.at("bundle");
     result["win_id"] = std::stoi(id);
@@ -94,13 +93,18 @@ json probe(const json &q)
         if (!std::regex_search(header, m, owner) || m[1] != bundle ||
             (std::regex_search(header, m, winId) && m[1] != id) || std::regex_search(header, wrongState))
             return false;
-        result[key] = std::move(raw);
+        if (key)
+            result[key] = std::move(raw);
         return true;
     };
-    if (q.value("include_runtime", true) &&
+    const bool runtime = q.value("include_runtime", true);
+    const bool inspector = q.value("include_inspector", true);
+    if (!runtime && !inspector && !read(nullptr, u"-frontend"))
+        return result;
+    if (runtime &&
         !(read("fe_raw", u"-frontend") && read("nav_raw", u"-navigation") && read("ov_raw", u"-overlay")))
         return result;
-    if (q.value("include_inspector", true) && !read("insp_raw", u"-inspector"))
+    if (inspector && !read("insp_raw", u"-inspector"))
         return result;
     result["in_foreground"] = true;
     return result;

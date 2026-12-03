@@ -1,0 +1,141 @@
+--- system_ui_controller.h
++++ system_ui_controller.h
+@@ -16,6 +16,7 @@
+ #ifndef SYSTEM_UI_CONTROLLER_H
+ #define SYSTEM_UI_CONTROLLER_H
+ 
++#include <atomic>
+ #include "ui_controller.h"
+ 
+ namespace OHOS::uitest {
+@@ -105,7 +106,7 @@
+ 
+     private:
+         void  InjectMouseEvent(const MouseEvent &event) const;
+-        bool connected_ = false;
++        std::atomic<bool> connected_ {false};
+         std::mutex dumpMtx;
+         mutable std::vector<int32_t> downKeys_;
+         int32_t currentUser_ = -1;
+--- system_ui_controller.cpp
++++ system_ui_controller.cpp
+@@ -87,6 +87,7 @@
+         void RegisterUiEventListener(shared_ptr<UiEventListener> listerner);
+ 
+     private:
++        mutex callbackMutex_;
+         function<void()> onConnectCallback_ = nullptr;
+         function<void()> onDisConnectCallback_ = nullptr;
+         atomic<uint64_t> lastEventMillis_ = 0;
+@@ -234,16 +235,19 @@
+ 
+     void UiEventMonitor::SetOnAbilityConnectCallback(function<void()> onConnectCb)
+     {
++        lock_guard<mutex> lock(callbackMutex_);
+         onConnectCallback_ = std::move(onConnectCb);
+     }
+ 
+     void UiEventMonitor::SetOnAbilityDisConnectCallback(function<void()> onDisConnectCb)
+     {
++        lock_guard<mutex> lock(callbackMutex_);
+         onDisConnectCallback_ = std::move(onDisConnectCb);
+     }
+ 
+     void UiEventMonitor::OnAbilityConnected()
+     {
++        lock_guard<mutex> lock(callbackMutex_);
+         if (onConnectCallback_ != nullptr) {
+             onConnectCallback_();
+         }
+@@ -251,6 +255,7 @@
+ 
+     void UiEventMonitor::OnAbilityDisconnected()
+     {
++        lock_guard<mutex> lock(callbackMutex_);
+         if (onDisConnectCallback_ != nullptr) {
+             onDisConnectCallback_();
+         }
+@@ -392,6 +397,7 @@
+     SysUiController::~SysUiController()
+     {
+         DisConnectFromSysAbility();
++        g_monitorInstance_->SetOnAbilityDisConnectCallback(nullptr);
+     }
+ 
+     bool SysUiController::Initialize(ApiCallErr &error)
+@@ -1149,17 +1155,36 @@
+         return true;
+     }
+ 
++    // The accessibility service can notify before wait starts or after it times out.
++    // Each registered callback owns its own signal until the monitor replaces it.
++    struct AbilitySignal {
++        mutex mtx;
++        condition_variable condition;
++        bool ready = false;
++
++        void Notify()
++        {
++            lock_guard<mutex> lock(mtx);
++            ready = true;
++            condition.notify_all();
++        }
++
++        bool Wait(chrono::milliseconds timeout)
++        {
++            unique_lock<mutex> lock(mtx);
++            return condition.wait_for(lock, timeout, [this] { return ready; });
++        }
++    };
++
+     bool SysUiController::ConnectToSysAbility(ApiCallErr &error)
+     {
+         if (connected_) {
+             return true;
+         }
+-        mutex mtx;
+-        unique_lock<mutex> uLock(mtx);
+-        std::shared_ptr<condition_variable> condition = make_shared<condition_variable>();
+-        auto onConnectCallback = [condition]() {
++        auto signal = make_shared<AbilitySignal>();
++        auto onConnectCallback = [signal]() {
+             LOG_I("Success connect to AccessibilityUITestAbility");
+-            condition->notify_all();
++            signal->Notify();
+         };
+         auto onDisConnectCallback = [this]() { this->connected_ = false; };
+         if (g_monitorInstance_ == nullptr) {
+@@ -1189,7 +1214,7 @@
+             return false;
+         }
+         const auto timeout = chrono::milliseconds(7000);
+-        if (condition->wait_for(uLock, timeout) == cv_status::timeout) {
++        if (!signal->Wait(timeout)) {
+             LOG_E("Wait connection to AccessibilityUITestAbility timed out");
+             error = ApiCallErr(ERR_INITIALIZE_FAILED, "Can not connect to AAMS, RET_TIMEOUT");
+             return false;
+@@ -1216,12 +1241,10 @@
+             return;
+         }
+         connected_ = false;
+-        mutex mtx;
+-        unique_lock<mutex> uLock(mtx);
+-        condition_variable condition;
+-        auto onDisConnectCallback = [&condition]() {
++        auto signal = make_shared<AbilitySignal>();
++        auto onDisConnectCallback = [signal]() {
+             LOG_I("Success disconnect from AccessibilityUITestAbility");
+-            condition.notify_all();
++            signal->Notify();
+         };
+         g_monitorInstance_->SetOnAbilityDisConnectCallback(onDisConnectCallback);
+         auto ability = AccessibilityUITestAbility::GetInstance();
+@@ -1232,7 +1255,7 @@
+             return;
+         }
+         const auto timeout = chrono::milliseconds(200);
+-        if (condition.wait_for(uLock, timeout) == cv_status::timeout) {
++        if (!signal->Wait(timeout)) {
+             LOG_E("Wait disconnection from AccessibilityUITestAbility timed out");
+             return;
+         }

@@ -3,7 +3,10 @@
 Build against the **same Oniro platform build as the guest**. The platform's native
 `uitest` target supplies the accessibility controller objects and the generated GN
 flags. The script only reads the platform tree; it writes into this directory's
-`build/{arm64,x86_64}/`.
+`build/{arm64,x86_64}/`. Once the platform libraries and generated headers exist,
+missing UiTest archives can be built privately from the same GN rules. The API 26
+accessibility controller is compiled with a local callback-lifetime fix so an
+IPC notification arriving after a client disconnects cannot use its old stack.
 
 ```sh
 OHOS_ROOT=/data2/syang75/openharmony-oniro ./build.sh arm64 x86_64
