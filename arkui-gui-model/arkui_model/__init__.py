@@ -1,5 +1,6 @@
 """Modular ArkUI GUI modeling, formal abstract interpretation (P1), and demand-driven observation (P2)."""
 
+from .daemon import DaemonArkUIProbe, DaemonClient, DaemonTransport
 from .inspector import IncrementalInspectorRefiner, parse_inspector_nodes
 from .lazy import ArkUIObservingDevice, LazyCacheStats, configure_observation
 from .runtime import (
@@ -41,6 +42,9 @@ __all__ = [
     "ARKUI_REPEAT_ITEM_TYPES",
     "ARKUI_SCROLL_AXES",
     "AbstractState",
+    "DaemonArkUIProbe",
+    "DaemonClient",
+    "DaemonTransport",
     "ArkUILightweightProbe",
     "ArkUIObservingDevice",
     "ArkUIRouterPage",

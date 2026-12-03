@@ -339,6 +339,51 @@ def _dump_command(sections: list[str]) -> str:
     return "\n".join(commands)
 
 
+def signal_from_sections(
+    target_bundle: str, wid: int, data: dict[str, str], include_runtime: bool,
+) -> tuple[ArkUIRuntimeSignal | None, str]:
+    in_fg = True
+    for section, part in data.items():
+        if section == "inspector" and include_runtime and not part.strip():
+            continue  # Owned runtime window, but no inspector tree.
+        header = part.partition("|->")[0]
+        reported_id = header_field(header, "WinId")
+        if (header_field(header, "bundleName") != target_bundle
+                or (reported_id and reported_id != str(wid))):
+            return None, ""
+        if any(header_field(header, key).lower() in ("false", "0") for key in ("IsVisible", "IsFocused")):
+            in_fg = False
+    insp_raw = data.get("inspector", "")
+    if include_runtime:
+        pages = parse_frontend(data["frontend"])
+        nav_dests, ui_cnt, tx_flags, vsync = parse_navigation(data["navigation"])
+        sheets, modals, masks = parse_overlay(data["overlay"])
+        sig = ArkUIRuntimeSignal(
+            win_id=wid,
+            in_foreground=in_fg,
+            router_stack=pages,
+            nav_destinations=nav_dests,
+            overlay_sheets=sheets,
+            overlay_modals=modals,
+            overlay_masks=masks,
+            ui_node_count=ui_cnt,
+            tx_flags=tx_flags,
+            vsync_id=vsync,
+            frame_dhash="",
+        )
+    else:
+        # Extract minimal txFlags / UINodeCount from inspector header if present
+        _, ui_cnt, tx_flags, vsync = parse_navigation(insp_raw[:1500])
+        sig = ArkUIRuntimeSignal(
+            win_id=wid,
+            in_foreground=in_fg,
+            ui_node_count=ui_cnt,
+            tx_flags=tx_flags,
+            vsync_id=vsync,
+        )
+    return sig, insp_raw
+
+
 class ShellArkUIProbe:
     """Read the focused window and its requested ArkUI sections in one shell RPC."""
 
@@ -377,47 +422,7 @@ class ShellArkUIProbe:
         if len(parts) != len(sections):
             return None, ""
 
-        data = dict(zip(sections, parts))
-        in_fg = True
-        for section, part in data.items():
-            if section == "inspector" and include_runtime and not part.strip():
-                continue  # Owned runtime window, but no inspector tree.
-            header = part.partition("|->")[0]
-            reported_id = header_field(header, "WinId")
-            if (header_field(header, "bundleName") != target_bundle
-                    or (reported_id and reported_id != str(wid))):
-                return None, ""
-            if any(header_field(header, key).lower() in ("false", "0") for key in ("IsVisible", "IsFocused")):
-                in_fg = False
-        insp_raw = data.get("inspector", "")
-        if include_runtime:
-            pages = parse_frontend(data["frontend"])
-            nav_dests, ui_cnt, tx_flags, vsync = parse_navigation(data["navigation"])
-            sheets, modals, masks = parse_overlay(data["overlay"])
-            sig = ArkUIRuntimeSignal(
-                win_id=wid,
-                in_foreground=in_fg,
-                router_stack=pages,
-                nav_destinations=nav_dests,
-                overlay_sheets=sheets,
-                overlay_modals=modals,
-                overlay_masks=masks,
-                ui_node_count=ui_cnt,
-                tx_flags=tx_flags,
-                vsync_id=vsync,
-                frame_dhash="",
-            )
-        else:
-            # Extract minimal txFlags / UINodeCount from inspector header if present
-            _, ui_cnt, tx_flags, vsync = parse_navigation(insp_raw[:1500])
-            sig = ArkUIRuntimeSignal(
-                win_id=wid,
-                in_foreground=in_fg,
-                ui_node_count=ui_cnt,
-                tx_flags=tx_flags,
-                vsync_id=vsync,
-            )
-        return sig, insp_raw
+        return signal_from_sections(target_bundle, wid, dict(zip(sections, parts)), include_runtime)
 
     def fetch_inspector_raw(self, target_bundle: str, win_id: int | None = None) -> str:
         """Fetch live ArkUI `-inspector` tree (~72ms median, includes exact bounds & flags)."""
