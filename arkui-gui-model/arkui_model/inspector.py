@@ -6,8 +6,7 @@ canonical, semantically-refined `uitest`-compatible JSON tree so all 6 legacy
 Android testing tools (APE, AHATest, Fastbot2, Sapienz, Mole, Odin) benefit
 unconsciously from:
   1. Single active foreground WindowScene (eliminates multi-window/focus aborts)
-  2. Declarative ArkUI Route (Router + NavDestination + Overlay) projected into
-     `pagePath` and `abilityName`
+  2. Physical page/ability attributes kept separate from declarative route metadata
   3. Exact screen-absolute bounds `[left,top][left+width,top+height]` with zero
      stale-coordinate cache issues
   4. Visible-only pruning, ArkUI `compid -> id`, inferred ArkUI scroll axes, and
@@ -20,10 +19,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .runtime import ArkUIRuntimeSignal
-from .scene import ARKUI_MODAL_TYPES, ARKUI_REPEAT_ITEM_TYPES, ARKUI_SCROLL_AXES
+from .runtime import ArkUIRuntimeSignal, header_field
+from .scene import (
+    ARKUI_CANVAS_TYPES, ARKUI_EDITABLE_TYPES, ARKUI_MODAL_TYPES, ARKUI_REPEAT_ITEM_TYPES,
+    ARKUI_SCROLL_AXES, actionable_modal,
+)
 
-_EDITABLE_TYPES = frozenset({"TextInput", "TextArea", "Search", "RichEditor"})
 _HEADER_RE = re.compile(r"^(\s*)\|->\s*(\S+)")
 _KV_RE = re.compile(r"^\s*\|?\s*([A-Za-z][A-Za-z0-9_ ]*?):\s*(.*)$")
 
@@ -63,6 +64,9 @@ def parse_inspector_nodes(raw: str) -> list[_RawInspNode]:
                 key = km.group(1).strip()
                 val = km.group(2).strip()
                 if key in (
+                    "bundleName",
+                    "abilityName",
+                    "pagePath",
                     "ID",
                     "compid",
                     "text",
@@ -136,7 +140,7 @@ class IncrementalInspectorRefiner:
         height = _float_int(a.get("height"))
         if width <= 0 or height <= 0:
             # Keep structural containers that have children even if width/height is 0
-            if not node.children:
+            if not node.children and node.wtype not in ARKUI_MODAL_TYPES:
                 return None, None
             bounds = None
             bounds_str = "[0,0][0,0]"
@@ -146,7 +150,7 @@ class IncrementalInspectorRefiner:
             x2 = max(x1, min(self._screen_w, left + width))
             y2 = max(y1, min(self._screen_h, top + height))
             if x2 <= x1 or y2 <= y1:
-                if not node.children:
+                if not node.children and node.wtype not in ARKUI_MODAL_TYPES:
                     return None, None
                 bounds = None
                 bounds_str = "[0,0][0,0]"
@@ -170,6 +174,8 @@ class IncrementalInspectorRefiner:
             a.get("selected", ""),
             a.get("enabled", ""),
             a.get("focused", ""),
+            bundle,
+            ability_token,
             page_token,
         )
         if nid:
@@ -185,7 +191,7 @@ class IncrementalInspectorRefiner:
         selected = _bool_str(a.get("selected"), False)
         enabled = _bool_str(a.get("enabled"), True)
         focused = _bool_str(a.get("focused"), False)
-        editable = "true" if wtype in _EDITABLE_TYPES else "false"
+        editable = "true" if wtype in ARKUI_EDITABLE_TYPES else "false"
         scrollable = "true" if (_bool_str(a.get("scrollable"), False) == "true" or wtype in ARKUI_SCROLL_AXES) else "false"
 
         attrs: dict[str, str] = {
@@ -230,55 +236,33 @@ class IncrementalInspectorRefiner:
     ) -> tuple[dict[str, Any] | None, int]:
         """Convert raw `-inspector` output into a `uitest`-format dict.
 
-        When `semantic_refinement=True` (P1+P2), projects declarative ArkUI Router stack +
-        NavDestination + Overlay into `pagePath` and scopes to top-most modal/sheet.
-        When `semantic_refinement=False` (P2-Only ablation), emits a plain `uitest`-equivalent
-        tree without P1 route projection or modal scoping.
+        Physical page/ability fields are not policy state IDs. Only the semantic
+        arm adds runtime metadata and scopes a confirmed actionable modal.
         """
         roots = parse_inspector_nodes(inspector_raw)
         if not roots:
             return None, 0
 
-        if semantic_refinement and signal is not None:
-            r_stack = ">".join(signal.router_paths) if signal.router_paths else (signal.router_top or "pages/Index")
-            nav_part = "|".join(signal.normalized_nav)
-            ov_part = signal.overlay_key
-            if nav_part or signal.overlay_sheets or signal.overlay_modals:
-                page_token = f"{r_stack}#nav={nav_part}#ov={ov_part}"
-            else:
-                page_token = r_stack
-        else:
-            page_token = "pages/Index"
-        ability_token = ability_name
+        header = inspector_raw.partition("|->")[0]
+        ability_token = header_field(header, "abilityName") or ability_name
+        page_token = header_field(header, "pagePath")
+        if not page_token and semantic_refinement and signal:
+            page_token = signal.router_top
 
-        # Scope to top-most visible ArkUI modal/sheet ONLY when semantic_refinement=True (P1)
-        modals: list[_RawInspNode] = []
-        if semantic_refinement:
-            def find_modals(n: _RawInspNode) -> None:
-                if _bool_str(n.attrs.get("visible"), True) == "false":
-                    return
-                if n.wtype in ARKUI_MODAL_TYPES and n.children:
-                    modals.append(n)
-                for c in n.children:
-                    find_modals(c)
-
-            for r in roots:
-                find_modals(r)
-
-        if modals:
-            entry_roots = [modals[-1]]
-        elif len(roots) == 1 and roots[0].wtype.lower() == "root" and roots[0].children:
-            entry_roots = roots[0].children
-        else:
-            entry_roots = roots
         interactive_count = 0
+        modal_counts: dict[int, int] = {}
 
-        def convert(n: _RawInspNode) -> dict[str, Any] | None:
+        def convert(n: _RawInspNode, owner: str, page: str, ability: str, enabled: bool) -> dict[str, Any] | None:
             nonlocal interactive_count
-            attrs, bounds = self._build_node_attrs(n, target_bundle, page_token, ability_token)
+            owner = n.attrs.get("bundleName") or owner
+            page = n.attrs.get("pagePath") or page
+            ability = n.attrs.get("abilityName") or ability
+            attrs, bounds = self._build_node_attrs(n, owner, page, ability)
             if attrs is None:
                 return None
 
+            before = interactive_count
+            enabled = enabled and attrs["enabled"] == "true"
             children_out: list[dict[str, Any]] = []
             repeat_seen = 0
             for ch in n.children:
@@ -286,12 +270,13 @@ class IncrementalInspectorRefiner:
                     repeat_seen += 1
                     if repeat_seen > self._max_repeat:
                         continue
-                conv = convert(ch)
+                conv = convert(ch, owner, page, ability, enabled)
                 if conv is not None:
                     children_out.append(conv)
 
             is_inter = (
-                bounds is not None
+                enabled and owner == target_bundle and bounds is not None
+                and n.wtype not in ARKUI_CANVAS_TYPES
                 and (
                     attrs["clickable"] == "true"
                     or attrs["longClickable"] == "true"
@@ -303,16 +288,26 @@ class IncrementalInspectorRefiner:
             if is_inter:
                 interactive_count += 1
 
-            if not children_out and not is_inter and not attrs["text"] and not attrs["id"] and not attrs["description"]:
+            if (n.wtype not in ARKUI_MODAL_TYPES and not children_out and not is_inter
+                    and not (attrs["text"] or attrs["id"] or attrs["description"])):
                 return None
 
-            return {"attributes": attrs, "children": children_out}
+            node = {"attributes": attrs, "children": children_out}
+            if semantic_refinement and n.wtype in ARKUI_MODAL_TYPES:
+                modal_counts[id(node)] = interactive_count - before
+            return node
 
         converted_children = []
-        for r in entry_roots:
-            c = convert(r)
-            if c is not None:
-                converted_children.append(c)
+        for r in roots:
+            node = convert(r, target_bundle, page_token, ability_token, True)
+            if node is None:
+                continue
+            if len(roots) == 1 and r.wtype.lower() == "root":
+                converted_children.extend(node["children"])
+                page_token = node["attributes"]["pagePath"]
+                ability_token = node["attributes"]["abilityName"]
+            else:
+                converted_children.append(node)
 
         if not converted_children or interactive_count == 0:
             return None, 0
@@ -334,6 +329,14 @@ class IncrementalInspectorRefiner:
             },
             "children": converted_children,
         }
+        module = header_field(header, "moduleName")
+        if module:
+            win_scene["attributes"]["moduleName"] = module
+        if modal_counts:
+            modal = actionable_modal(win_scene, target_bundle)
+            if modal is not None:
+                win_scene["children"] = [modal]
+                interactive_count = modal_counts[id(modal)]
         root_doc: dict[str, Any] = {
             "attributes": {
                 "type": "root",

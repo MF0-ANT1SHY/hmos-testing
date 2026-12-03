@@ -3,8 +3,8 @@
 Implements `testing_core.SemanticDevice` with strict 2x2 ablation switches:
   - (semantic_equivalence=False, lazy_observation=False) -> Baseline (returns `inner` directly)
   - (semantic_equivalence=True,  lazy_observation=False) -> P1-Only (full `uitest` + P1 runtime evidence)
-  - (semantic_equivalence=False, lazy_observation=True)  -> P2-Only (single-RPC `-inspector` ~88ms, no P1 route/modal refinement)
-  - (semantic_equivalence=True,  lazy_observation=True)  -> P1+P2   (single-RPC fused `-frontend/-navigation/-overlay/-inspector` ~190ms)
+  - (semantic_equivalence=False, lazy_observation=True)  -> P2-Only (single-RPC `-inspector`, no P1 route/modal refinement)
+  - (semantic_equivalence=True,  lazy_observation=True)  -> P1+P2   (single-RPC fused `-frontend/-navigation/-overlay/-inspector`)
 
 Hard invariants:
   1. Zero post-dump guard RPCs after a full `uitest dumpLayout`.
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from testing_core import (
 
 from .inspector import IncrementalInspectorRefiner
 from .runtime import ArkUILightweightProbe, ArkUIRuntimeSignal
+from .scene import ARKUI_CANVAS_TYPES, build_scene_from_dict
 
 
 @dataclass
@@ -78,19 +80,23 @@ class LazyCacheStats:
         }
 
 
-def _inject_runtime_json(raw_json: str, signal: ArkUIRuntimeSignal) -> str:
-    """Embed `__arkui_runtime__` into root JSON object (P1 consumer boundary only)."""
-    s = raw_json.strip()
-    if not s or not s.startswith("{"):
-        return raw_json
-    try:
-        doc = json.loads(s)
-        if isinstance(doc, dict):
-            doc["__arkui_runtime__"] = signal.to_dict()
-            return json.dumps(doc, separators=(",", ":"), ensure_ascii=False)
-    except Exception:
-        pass
-    return raw_json
+def _owned_window(doc: dict[str, Any], bundle: str, win_id: str | None) -> dict[str, Any] | None:
+    """Match the full tree to the probe; not all builds report a windowId."""
+    roots = doc.get("children") or []
+    if (doc.get("attributes") or {}).get("bundleName"):
+        roots = [doc]
+    visible = [node for node in roots if isinstance(node, dict)
+               and str((node.get("attributes") or {}).get("visible")).lower() != "false"]
+    focused = []
+    for node in visible:
+        attrs = node.get("attributes") or {}
+        if str(attrs.get("windowFocused", attrs.get("focused"))).lower() == "true":
+            focused.append(node)
+    for node in focused or visible:
+        attrs = node.get("attributes") or {}
+        if attrs.get("bundleName") == bundle and (not win_id or str(attrs.get("windowId", win_id)) == win_id):
+            return node
+    return None
 
 
 class ArkUIObservingDevice:
@@ -117,26 +123,21 @@ class ArkUIObservingDevice:
         self.latest_signal: ArkUIRuntimeSignal | None = None
         self._last_exact_tx: str = ""
         self._last_raw_json: str = ""
-        self._opaque_fallback: bool = False
-        self._consecutive_insp_empty: int = 0
+        self._opaque_fallback: str | None = None
+        self._dirty_after_input = False
+        self._last_inspector = ""
 
     def _invalidate(self) -> None:
         """Explicitly clear cached epoch state on ownership/session transitions or errors."""
         self._last_exact_tx = ""
         self._last_raw_json = ""
-        self._opaque_fallback = False
-        self._consecutive_insp_empty = 0
+        self._opaque_fallback = None
+        self._last_inspector = ""
+        self._dirty_after_input = False
+        self.latest_signal = None
         self._refiner.clear_cache()
         if hasattr(self._probe, "invalidate"):
             self._probe.invalidate(self._bundle)
-
-    def _can_serve(self, sig: ArkUIRuntimeSignal | None) -> bool:
-        """Explicit eligibility predicate for cheap `-inspector` synthesis."""
-        if not self._lazy or self._opaque_fallback:
-            return False
-        if sig is None or not sig.in_foreground or sig.win_id is None:
-            return False
-        return True
 
     def _record_signal(self, sig: ArkUIRuntimeSignal) -> None:
         self.latest_signal = sig
@@ -151,108 +152,121 @@ class ArkUIObservingDevice:
         t_wall0 = time.perf_counter()
         self.stats.total_dump_calls += 1
         try:
-            return self._dump_layout_impl()
+            res = self._dump_layout_impl()
+            if res.exit_code or not res.output:
+                self._invalidate()
+            return res
+        except Exception:
+            self._invalidate()
+            raise
         finally:
             self.stats.total_wall_ms += (time.perf_counter() - t_wall0) * 1000.0
 
-    def _dump_layout_impl(self) -> ShellResult:
-        # ---- Arm (P1=True, P2=False): Full uitest + runtime evidence ----
-        if not self._lazy:
-            sig: ArkUIRuntimeSignal | None = None
-            if self._semantic:
-                tp0 = time.perf_counter()
-                sig = self._probe.probe(self._bundle, include_visual=False)
-                self.stats.probe_ms_total += (time.perf_counter() - tp0) * 1000.0
-                if sig is not None:
-                    self._record_signal(sig)
-            self.stats.full_uitest_dumps += 1
-            td0 = time.perf_counter()
-            res = self._inner.dump_layout()
-            self.stats.full_dump_ms_total += (time.perf_counter() - td0) * 1000.0
-            if res.exit_code == 0 and res.output and self._semantic and sig is not None:
-                return ShellResult(exit_code=0, output=_inject_runtime_json(res.output, sig))
-            return res
+    def _full_dump(self) -> ShellResult:
+        self.stats.full_uitest_dumps += 1
+        started = time.perf_counter()
+        try:
+            return self._inner.dump_layout()
+        finally:
+            self.stats.full_dump_ms_total += (time.perf_counter() - started) * 1000
 
-        # ---- Opaque-surface circuit breaker (e.g. Flutter XComponent) ----
-        if self._opaque_fallback:
-            self.stats.opaque_bypasses += 1
-            self.stats.full_uitest_dumps += 1
-            td0 = time.perf_counter()
-            res = self._inner.dump_layout()
-            self.stats.full_dump_ms_total += (time.perf_counter() - td0) * 1000.0
+    def _finish_full(self, res: ShellResult, sig: ArkUIRuntimeSignal | None) -> ShellResult:
+        if res.exit_code or not res.output:
             return res
+        try:
+            doc = json.loads(res.output)
+        except ValueError:
+            doc = None
+        win_id = str(sig.win_id) if sig is not None else self._opaque_fallback
+        window = _owned_window(doc, self._bundle, win_id) if isinstance(doc, dict) else None
+        if window is None:
+            self._invalidate()
+        elif sig is not None:
+            self._record_signal(sig)
+            if self._semantic:
+                doc["__arkui_runtime__"] = sig.to_dict()
+                return ShellResult(0, json.dumps(doc, separators=(",", ":"), ensure_ascii=False))
+        elif self._opaque_fallback is None:
+            # Headerless/failed inspectors are never actionable evidence. A full
+            # tree can independently identify an owned, canvas-only window.
+            scene = build_scene_from_dict(window, self._bundle)
+            if (any(w.widget_type in ARKUI_CANVAS_TYPES for w in scene.widgets)
+                    and all(w.widget_type in ARKUI_CANVAS_TYPES for w in scene.interactive_widgets)):
+                self._opaque_fallback = str(window["attributes"].get("windowId", ""))
+        return res
+
+    def _runtime_sample(self) -> ArkUIRuntimeSignal | None:
+        started = time.perf_counter()
+        try:
+            return self._probe.probe(self._bundle, include_visual=False)
+        finally:
+            self.stats.probe_ms_total += (time.perf_counter() - started) * 1000
+
+    def _dump_layout_impl(self) -> ShellResult:
+        if not self._lazy:
+            if not self._semantic:
+                return self._full_dump()
+            # The full accessibility tree and runtime evidence are independent reads.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                sample = executor.submit(self._runtime_sample)
+                res = self._full_dump()
+                sig = sample.result()
+            self.latest_signal = None
+            if sig is None or not sig.in_foreground or sig.win_id is None:
+                return res
+            return self._finish_full(res, sig)
+
+        if self._opaque_fallback is not None:
+            self.latest_signal = None
+            self.stats.opaque_bypasses += 1
+            return self._finish_full(self._full_dump(), None)
 
         # ---- Single-RPC Fused Acquisition (P2-Only: -inspector only; P1+P2: runtime + -inspector) ----
-        sig = None
-        insp_raw = ""
         tp0 = time.perf_counter()
-        if hasattr(self._probe, "probe_fused"):
-            sig, insp_raw = self._probe.probe_fused(
-                self._bundle,
-                include_runtime=self._semantic,
-                include_inspector=True,
-            )
-        else:
-            sig = self._probe.probe(self._bundle, include_visual=False)
-            if sig is not None and self._can_serve(sig) and hasattr(self._probe, "fetch_inspector_raw"):
-                insp_raw = self._probe.fetch_inspector_raw(self._bundle, sig.win_id)
+        sig, insp_raw = self._probe.probe_fused(self._bundle, include_runtime=self._semantic)
         self.stats.probe_ms_total += (time.perf_counter() - tp0) * 1000.0
 
-        if sig is not None:
-            self._record_signal(sig)
+        if sig is None or not sig.in_foreground or sig.win_id is None:
+            self._invalidate()
+            res = self._full_dump()
+            if any(kind in res.output for kind in ARKUI_CANVAS_TYPES):
+                return self._finish_full(res, None)
+            return res
 
-            # Fast-Path L0: Consecutive exact transactionFlags + UINodeCount + route + overlay unchanged
-            if (
-                sig.in_foreground
-                and sig.tx_flags
-                and sig.ui_node_count is not None
-                and sig.exact_tx_fingerprint == self._last_exact_tx
-                and self._last_raw_json
-            ):
-                self.stats.hits_consecutive_tx += 1
-                return ShellResult(exit_code=0, output=self._last_raw_json)
+        same_runtime = not self._semantic or sig == self.latest_signal
+        self._record_signal(sig)
+        if (
+            not self._dirty_after_input
+            and same_runtime
+            and sig.tx_flags
+            and sig.ui_node_count is not None
+            and sig.exact_tx_fingerprint == self._last_exact_tx
+            and insp_raw == self._last_inspector
+            and self._last_raw_json
+        ):
+            self.stats.hits_consecutive_tx += 1
+            return ShellResult(exit_code=0, output=self._last_raw_json)
 
-            # Fast-Path L1: Single-RPC Incremental Inspector Synthesis (no extra RPC!)
-            if self._can_serve(sig):
-                ts0 = time.perf_counter()
-                refined_doc, inter_cnt = (
-                    self._refiner.synthesize(
-                        insp_raw,
-                        self._bundle,
-                        sig if self._semantic else None,
-                        semantic_refinement=self._semantic,
-                    )
-                    if insp_raw
-                    else (None, 0)
-                )
-                self.stats.synth_ms_total += (time.perf_counter() - ts0) * 1000.0
-                if refined_doc is not None and inter_cnt > 0:
-                    self._consecutive_insp_empty = 0
-                    self.stats.hits_inspector_synth += 1
-                    out_json = json.dumps(refined_doc, separators=(",", ":"), ensure_ascii=False)
-                    self._last_exact_tx = sig.exact_tx_fingerprint
-                    self._last_raw_json = out_json
-                    return ShellResult(exit_code=0, output=out_json)
-                # Empty / opaque inspector tree -> trip circuit breaker after 2 consecutive misses
-                self._consecutive_insp_empty += 1
-                if self._consecutive_insp_empty >= 2:
-                    self._opaque_fallback = True
-        else:
-            self._last_exact_tx = ""
-            self._last_raw_json = ""
-
-        # ---- Fallback: Full uitest dumpLayout with ZERO post-dump guard RPCs ----
-        self.stats.full_uitest_dumps += 1
-        td0 = time.perf_counter()
-        res = self._inner.dump_layout()
-        self.stats.full_dump_ms_total += (time.perf_counter() - td0) * 1000.0
-
-        if res.exit_code == 0 and res.output and self._semantic and sig is not None:
-            enriched = _inject_runtime_json(res.output, sig)
+        ts0 = time.perf_counter()
+        refined_doc, inter_cnt = self._refiner.synthesize(
+            insp_raw, self._bundle, sig if self._semantic else None,
+            semantic_refinement=self._semantic,
+        )
+        self.stats.synth_ms_total += (time.perf_counter() - ts0) * 1000
+        if refined_doc is not None and inter_cnt:
+            self.stats.hits_inspector_synth += 1
+            self._last_raw_json = json.dumps(refined_doc, separators=(",", ":"), ensure_ascii=False)
             self._last_exact_tx = sig.exact_tx_fingerprint
-            self._last_raw_json = enriched
-            return ShellResult(exit_code=0, output=enriched)
-        return res
+            self._last_inspector = insp_raw
+            self._dirty_after_input = False
+            return ShellResult(exit_code=0, output=self._last_raw_json)
+
+        # Owned but no actionable inspector children: use live full trees
+        # until the next lifecycle transition, never a flags/count cache.
+        self._opaque_fallback = str(sig.win_id)
+        self._last_raw_json = self._last_inspector = self._last_exact_tx = ""
+
+        return self._finish_full(self._full_dump(), sig)
 
     # ---- Delegate all other SemanticDevice methods transparently ----
 
@@ -286,6 +300,7 @@ class ArkUIObservingDevice:
         return self._inner.dispatch_intent(spec)
 
     def perform_input(self, action: InputAction) -> ShellResult:
+        self._dirty_after_input = True
         return self._inner.perform_input(action)
 
     def capture_screenshot(self, path: Path | None = None) -> bytes:

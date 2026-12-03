@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import Mock
 
-from testing_core import ShellResult
+import pytest
+
+from testing_core import InputAction, InputKind, ShellResult
 from arkui_model import (
     ArkUIObservingDevice,
     ArkUIRouterPage,
     ArkUIRuntimeSignal,
     IncrementalInspectorRefiner,
+    ShellArkUIProbe,
     alpha_arkui,
     build_scene_from_dict,
     configure_observation,
@@ -323,9 +331,11 @@ def test_p2_four_ablation_arms_and_opaque_circuit_breaker():
     obs3 = configure_observation(inner3, _StubProbe([_SAMPLE_INSPECTOR], ["[1,1]"]), "com.example.demo", semantic_equivalence=True, lazy_observation=True)
     r3 = obs3.dump_layout()
     assert inner3.dump_calls == 0
-    assert "__arkui_runtime__" in r3.output and "#nav=" in r3.output
+    projected = json.loads(r3.output)
+    assert projected["__arkui_runtime__"]["nav_destinations"]
+    assert projected["children"][0]["attributes"]["pagePath"] == "pages/Index"
 
-    # Opaque-surface circuit breaker: 2 empty inspector trees -> bypasses directly to inner.dump_layout()
+    # Opaque-surface circuit breaker: One empty inspector tree -> bypasses directly to inner.dump_layout()
     inner4 = _StubInner()
     probe4 = _StubProbe(["", "", ""], ["[1,1]", "[1,2]", "[1,3]"])
     obs4 = configure_observation(inner4, probe4, "com.example.demo", semantic_equivalence=True, lazy_observation=True)
@@ -333,9 +343,291 @@ def test_p2_four_ablation_arms_and_opaque_circuit_breaker():
     obs4.dump_layout()
     obs4.dump_layout()
     assert inner4.dump_calls == 3
-    assert obs4.stats.opaque_bypasses == 1
-    assert probe4.calls == 2  # 3rd call bypassed probe completely!
+    assert obs4.stats.opaque_bypasses == 2
+    assert probe4.calls == 1
     obs4.start_ability("com.example.demo", "EntryAbility")
-    assert obs4._opaque_fallback is False  # invalidated cleanly!
+    assert obs4._opaque_fallback is None
     assert hamming64("0000000000000000", "0000000000000001") == 1
     assert normalize_text("Time 12:34:56 (99 items)") == "Time #:#:# (# items)"
+
+_BUNDLE = "com.example.demo"
+_WMS = """WindowName DisplayId Pid WinId Type Mode Flag ZOrd Orientation
+SCBDesktop8 0 3446 14 2001 1 0 2 0
+demo0 0 19301 64 1 1 0 102 0
+Focus window: 64
+"""
+
+
+@pytest.mark.parametrize("arm,sections", [
+    ("p1_only", ("frontend", "navigation", "overlay")),
+    ("p2_only", ("inspector",)),
+    ("p1_p2", ("frontend", "navigation", "overlay", "inspector")),
+])
+def test_guest_probe_fans_out_in_one_rpc_and_parses_in_order(tmp_path, arm, sections):
+    # Each child waits for every sibling in *its* RPC before producing any
+    # output. Serial execution fails deterministically, without timing budgets.
+    hidumper = tmp_path / "hidumper"
+    hidumper.write_text("""#!/bin/sh
+section=${4##*-}
+touch "$READY/$section"
+n=0
+while [ "$n" -lt 150 ]; do
+    set -- "$READY"/*
+    [ "$#" = "$COUNT" ] && break
+    n=$((n+1))
+    sleep 0.01
+done
+[ "$#" = "$COUNT" ] || exit 1
+cat "$FIXTURES/$section"
+[ "$FAIL" != "$section" ]
+""")
+    hidumper.chmod(0o755)
+    header = "IsVisible: true\nbundleName: com.example.demo\n"
+    outputs = {
+        "frontend": header + "Page[1], name: Detail\n Path: pages/\n",
+        "navigation": header + "transactionFlags: [9,1]\n UINodeCount:42\n| [Detail]{ Visible? Yes }\n",
+        "overlay": header + "SheetMapInfo\n Size: 2\n",
+        "inspector": _SAMPLE_INSPECTOR,
+    }
+    guest_tmp = tmp_path / "guest-tmp"
+    guest_tmp.mkdir()
+    for section, output in outputs.items():
+        (tmp_path / section).write_text(output)
+
+    def observe(name, failing_section=""):
+        ready = tmp_path / name
+        ready.mkdir()
+        device = Mock()
+        device.dump_windows.return_value = ShellResult(0, _WMS)
+
+        def shell(cmd, *, timeout_s):
+            proc = subprocess.run(
+                ["sh", "-c", cmd.replace("/data/local/tmp", str(guest_tmp))],
+                env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                     "COUNT": str(len(sections)), "FIXTURES": str(tmp_path),
+                     "READY": str(ready), "FAIL": failing_section},
+                check=False, capture_output=True, text=True, timeout=timeout_s,
+            )
+            return ShellResult(proc.returncode, proc.stdout)
+
+        device.shell.side_effect = shell
+        probe = ShellArkUIProbe(device)
+        if arm == "p1_only":
+            signal, inspector = probe.probe(_BUNDLE), ""
+        else:
+            signal, inspector = probe.probe_fused(_BUNDLE, include_runtime=arm == "p1_p2")
+        device.shell.assert_called_once()
+        assert {path.name for path in ready.iterdir()} == set(sections)
+        return signal, inspector
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        for sig, inspector in executor.map(observe, ("first", "second")):
+            assert sig.in_foreground and sig.win_id == 64 and sig.ui_node_count == 42
+            assert sig.router_top == ("pages/Detail" if "frontend" in sections else "")
+            assert sig.overlay_sheets == (2 if "overlay" in sections else 0)
+            assert ("btn_go" in inspector) == ("inspector" in sections)
+            if "navigation" in sections:
+                assert sig.nav_destinations == ("| [Detail]{ Visible? Yes }",)
+    assert observe("failed", sections[0]) == (None, "")
+    assert not list(guest_tmp.iterdir())
+
+
+@pytest.mark.parametrize("foreign", [
+    _SAMPLE_INSPECTOR.replace(_BUNDLE, _BUNDLE + ".other"),
+    _SAMPLE_INSPECTOR.replace("bundleName:" + _BUNDLE, "") + "\n  | bundleName:" + _BUNDLE,
+])
+def test_cached_window_requires_exact_header_owner_on_each_section(foreign):
+    device = Mock()
+    device.dump_windows.return_value = ShellResult(0, _WMS)
+    probe = ShellArkUIProbe(device)
+    device.shell.return_value = ShellResult(0, _SAMPLE_INSPECTOR)
+    assert probe.probe_fused(_BUNDLE, include_runtime=False)[0].win_id == 64
+    device.shell.return_value = ShellResult(0, "===ARKUI_SEP===".join([_SAMPLE_INSPECTOR] * 3 + [foreign]))
+    assert probe.probe_fused(_BUNDLE) == (None, "")
+    device.shell.return_value = ShellResult(0, foreign)
+    assert probe.probe_fused(_BUNDLE, include_runtime=False) == (None, "")
+    assert device.dump_windows.call_count == 2
+
+
+def test_p1_only_full_dump_and_probe_overlap():
+    rendezvous = Barrier(2, timeout=3)
+    full = _sample_arkui_doc()
+    inner, probe = Mock(), Mock()
+
+    def dump():
+        rendezvous.wait()
+        return ShellResult(0, json.dumps(full))
+
+    def sample(bundle, *, include_visual):
+        rendezvous.wait()
+        return ArkUIRuntimeSignal(win_id=64)
+
+    inner.dump_layout.side_effect = dump
+    probe.probe.side_effect = sample
+    obs = configure_observation(inner, probe, _BUNDLE, lazy_observation=False)
+    doc = json.loads(obs.dump_layout().output)
+    assert doc.pop("__arkui_runtime__")["win_id"] == 64
+    assert doc == full and obs.stats.full_uitest_dumps == 1
+
+
+@pytest.mark.parametrize("semantic", [False, True])
+def test_tx_reuse_only_on_unchanged_poll(semantic):
+    sig = ArkUIRuntimeSignal(win_id=64, ui_node_count=42, tx_flags="[100,1]")
+    moved = _SAMPLE_INSPECTOR.replace("text: Go", "text: Done").replace("left: 100", "left: 50")
+    inner, probe = Mock(), Mock()
+    probe.probe_fused.side_effect = [(sig, raw) for raw in (
+        _SAMPLE_INSPECTOR, _SAMPLE_INSPECTOR, moved, moved, moved, _SAMPLE_INSPECTOR,
+    )]
+    obs = configure_observation(inner, probe, _BUNDLE, semantic_equivalence=semantic)
+
+    def button():
+        scene = alpha_arkui(json.loads(obs.dump_layout().output), _BUNDLE)
+        widget, = scene.interactive_widgets
+        return widget.text, widget.center
+
+    assert button() == button() == ("Go", (250, 360))
+    obs.perform_input(InputAction(InputKind.CLICK, 250, 360))
+    assert button() == ("Done", (200, 360))
+    obs.perform_input(InputAction(InputKind.CLICK, 200, 360))
+    assert button() == button() == ("Done", (200, 360))
+    assert button() == ("Go", (250, 360))  # asynchronous change with no input
+    assert (obs.stats.hits_inspector_synth, obs.stats.hits_consecutive_tx) == (4, 2)
+    assert inner.perform_input.call_count == 2
+    inner.dump_layout.assert_not_called()
+
+
+@pytest.mark.parametrize("semantic", [False, True])
+@pytest.mark.parametrize("inspector", ["", _SAMPLE_INSPECTOR.replace("|-> Button", "|-> XComponent")])
+def test_first_opaque_sample_bypasses_until_next_launch(semantic, inspector):
+    sig = ArkUIRuntimeSignal(win_id=64, ui_node_count=42, tx_flags="[100,1]")
+    inner, probe = Mock(), Mock()
+    probe.probe_fused.side_effect = [
+        (sig, _SAMPLE_INSPECTOR), (sig, inspector),
+        (ArkUIRuntimeSignal(win_id=85), _SAMPLE_INSPECTOR),
+    ]
+    inner.dump_layout.side_effect = [
+        ShellResult(0, json.dumps(_sample_arkui_doc(page=page))) for page in ("First", "Second", "Third")
+    ]
+    obs = configure_observation(inner, probe, _BUNDLE, semantic_equivalence=semantic)
+    assert "btn_go" in obs.dump_layout().output
+    for page in ("First", "Second", "Third"):
+        doc = json.loads(obs.dump_layout().output)
+        assert doc["children"][0]["attributes"]["pagePath"] == page
+        obs.perform_input(InputAction(InputKind.BACK))
+    assert probe.probe_fused.call_count == 2
+    assert obs.stats.opaque_bypasses == 2 and obs.stats.hits_consecutive_tx == 0
+    obs.force_stop(_BUNDLE)
+    obs.start_ability(_BUNDLE, "EntryAbility")
+    assert "btn_go" in obs.dump_layout().output
+    assert obs.latest_signal.win_id == 85
+
+
+@pytest.mark.parametrize("visible,height,clickable,enabled,scoped", [
+    (1, 200, 1, 1, True),
+    (0, 200, 1, 1, False),
+    (1, 0, 1, 1, False),
+    (1, 200, 0, 1, False),
+    (1, 200, 1, 0, False),
+])
+def test_inspector_and_scene_only_scope_an_actionable_modal(visible, height, clickable, enabled, scoped):
+    raw = _SAMPLE_INSPECTOR.replace("moduleName:entry", "moduleName:feature\nabilityName:Reader\npagePath:pages/Book")
+    raw += f"""
+    |-> BindSheet childSize:1
+      | visible: {visible}
+      | width: 550
+      | height: {height}
+      |-> Button childSize:0
+        | text: Accept
+        | clickable: {clickable}
+        | enabled: {enabled}
+        | width: 200
+        | height: 80
+"""
+    sig = ArkUIRuntimeSignal(win_id=64, router_stack=(ArkUIRouterPage(1, "Home"), ArkUIRouterPage(2, "Book")),
+                             overlay_sheets=1, nav_destinations=("Chapter",))
+    refiner = IncrementalInspectorRefiner()
+    for semantic in (True, False):
+        doc, count = refiner.synthesize(raw, _BUNDLE, sig, semantic_refinement=semantic)
+        assert count > 0
+        window = doc["children"][0]
+        attrs = window["attributes"]
+        assert (attrs["bundleName"], attrs["moduleName"], attrs["abilityName"], attrs["pagePath"]) == (
+            _BUNDLE, "feature", "Reader", "pages/Book",
+        )
+        assert ("btn_go" not in json.dumps(window)) == (scoped and semantic)
+        scene = alpha_arkui(doc, _BUNDLE)
+        assert (scene.modal_type == "BindSheet") == scoped
+        assert ("btn_go" not in {w.widget_id for w in scene.widgets}) == scoped
+
+
+def test_route_and_equivalence_need_actual_new_evidence():
+    doc = _sample_arkui_doc(page="pages/Detail")
+    expected = alpha_arkui(doc, _BUNDLE)
+    page = ArkUIRouterPage(1, "Detail", "pages/")
+    for sig in (ArkUIRuntimeSignal(win_id=44), ArkUIRuntimeSignal(router_stack=(page,))):
+        actual = alpha_arkui({**doc, "__arkui_runtime__": sig.to_dict()}, _BUNDLE)
+        assert (actual.route_key, actual.equivalence_id) == (expected.route_key, expected.equivalence_id)
+    for sig in (ArkUIRuntimeSignal(router_stack=(ArkUIRouterPage(1, "Home"), page)),
+                ArkUIRuntimeSignal(nav_destinations=("Chapter",)), ArkUIRuntimeSignal(overlay_masks=1)):
+        actual = alpha_arkui(doc, _BUNDLE, sig)
+        assert actual.route_key != expected.route_key and actual.equivalence_id != expected.equivalence_id
+
+
+def test_p1_does_not_attach_runtime_from_a_displaced_window():
+    probe, inner = Mock(), Mock()
+    probe.probe.return_value = ArkUIRuntimeSignal(win_id=64, router_stack=(ArkUIRouterPage(1, "Private"),))
+    foreign = _sample_arkui_doc(bundle="other.demo")
+    switched = _sample_arkui_doc()
+    switched["children"][0]["attributes"]["windowId"] = "85"
+    obs = configure_observation(inner, probe, _BUNDLE, lazy_observation=False)
+    for layout in (foreign, switched):
+        inner.dump_layout.return_value = ShellResult(0, json.dumps(layout))
+        assert json.loads(obs.dump_layout().output) == layout
+        assert obs.latest_signal is None
+
+
+def test_opaque_bypass_reopens_on_new_window_without_relaunch():
+    probe, inner = Mock(), Mock()
+    probe.probe_fused.side_effect = [
+        (ArkUIRuntimeSignal(win_id=64), ""), (ArkUIRuntimeSignal(win_id=85), _SAMPLE_INSPECTOR),
+    ]
+    obs = configure_observation(inner, probe, _BUNDLE)
+    for wid in (64, 85):
+        layout = _sample_arkui_doc()
+        layout["children"][0]["attributes"]["windowId"] = str(wid)
+        inner.dump_layout.return_value = ShellResult(0, json.dumps(layout))
+        assert json.loads(obs.dump_layout().output)["children"] == layout["children"]
+    assert "btn_go" in obs.dump_layout().output
+    assert probe.probe_fused.call_count == 2 and inner.dump_layout.call_count == 2
+
+
+def test_unusable_top_sheet_does_not_promote_an_older_sheet():
+    raw = _SAMPLE_INSPECTOR + """
+    |-> BindSheet
+      | width: 200
+      | height: 200
+      |-> Button
+        | clickable: 1
+        | width: 40
+        | height: 40
+    |-> BindSheet
+      | visible: 1
+      | width: 0
+      | height: 0
+"""
+    doc, count = IncrementalInspectorRefiner().synthesize(raw, _BUNDLE)
+    assert count == 2 and "btn_go" in json.dumps(doc)
+    assert not alpha_arkui(doc, _BUNDLE).modal_type
+
+
+def test_headerless_flutter_inspector_needs_owned_full_tree_for_breaker():
+    device = Mock()
+    device.dump_windows.return_value = ShellResult(0, _WMS)
+    device.shell.return_value = ShellResult(0, "")
+    flutter = _sample_arkui_doc()
+    flutter["children"][0]["children"] = [{"attributes": {"type": "XComponent", "bounds": "[0,0][1080,2340]"}}]
+    device.dump_layout.return_value = ShellResult(0, json.dumps(flutter))
+    obs = configure_observation(device, ShellArkUIProbe(device), _BUNDLE, semantic_equivalence=False)
+    assert obs.dump_layout() == obs.dump_layout() == device.dump_layout.return_value
+    assert obs.stats.opaque_bypasses == 1 and device.dump_layout.call_count == 2
+    device.shell.assert_called_once()

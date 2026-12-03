@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import re
 from dataclasses import dataclass
@@ -50,12 +49,15 @@ ARKUI_SCROLL_AXES: dict[str, str] = {
     "android.widget.HorizontalScrollView": "horizontal",
 }
 
-ARKUI_OPAQUE_SURFACE_TYPES = frozenset({
+ARKUI_EDITABLE_TYPES = frozenset({"TextInput", "TextArea", "Search", "RichEditor"})
+
+ARKUI_CANVAS_TYPES = frozenset({
     "XComponent",
     "Surface",
     "FlutterView",
-    "Web",
+    "Canvas",
 })
+ARKUI_OPAQUE_SURFACE_TYPES = ARKUI_CANVAS_TYPES | {"Web"}
 
 
 def normalize_text(text: str) -> str:
@@ -228,37 +230,89 @@ class ArkUIScene:
     complete: bool = True
 
 
-def _select_active_scope(root_dict: dict[str, Any], target_bundle: str) -> tuple[dict[str, Any], str]:
-    """Select the active ArkUI surface (top-most modal/sheet/dialog or target window)."""
-    modals: list[tuple[int, str, dict[str, Any]]] = []
-    windows: list[tuple[int, int, dict[str, Any]]] = []
+def _has_area(attrs: dict[str, Any]) -> bool:
+    bounds = _parse_bounds(attrs.get("bounds"))
+    return bool(bounds and bounds[2] > bounds[0] and bounds[3] > bounds[1])
 
-    def walk(node: dict[str, Any], eff_b: str, depth: int) -> None:
-        if not isinstance(node, dict):
-            return
+
+def actionable_modal(root: dict[str, Any], target_bundle: str | None = None) -> dict[str, Any] | None:
+    """Return the top visible modal only if it has area and usable descendants."""
+    top = None
+    top_enabled = False
+
+    def find(node: dict[str, Any], owner: str, enabled: bool) -> None:
+        nonlocal top, top_enabled
         attrs = node.get("attributes") or {}
-        b = str(attrs.get("bundleName") or "") or eff_b
         if str(attrs.get("visible", "true")).lower() == "false":
             return
-        wtype = str(attrs.get("type") or "")
-        is_modal = (wtype in ARKUI_MODAL_TYPES) or (str(attrs.get("modal", "")).lower() == "true")
-        if b == target_bundle and is_modal and (node.get("children") or []):
-            modals.append((depth, wtype, node))
-        if b == target_bundle and wtype in ("WindowScene", "root", "Window") and depth <= 2:
-            focused = 1 if str(attrs.get("focused", "")).lower() == "true" else 0
-            windows.append((focused, depth, node))
-        for ch in node.get("children") or []:
-            walk(ch, b, depth + 1)
+        owner = attrs.get("bundleName") or owner
+        enabled = enabled and str(attrs.get("enabled", "true")).lower() != "false"
+        if (target_bundle is None or owner == target_bundle) and (
+            attrs.get("type") in ARKUI_MODAL_TYPES or str(attrs.get("modal")).lower() == "true"
+        ):
+            top, top_enabled = node, enabled
+        for child in node.get("children") or ():
+            if isinstance(child, dict):
+                find(child, owner, enabled)
 
-    walk(root_dict, "", 0)
-    if modals:
-        _, mtype, mnode = modals[-1]
-        return mnode, mtype
-    if windows:
-        # Prefer focused window, then last in paint order
-        windows.sort(key=lambda x: (x[0], -x[1]))
-        return windows[-1][2], ""
-    return root_dict, ""
+    def actionable(node: dict[str, Any], inherited_owner: str | None) -> bool:
+        attrs = node.get("attributes") or {}
+        if any(str(attrs.get(flag)).lower() == "false" for flag in ("visible", "enabled")):
+            return False
+        owner = attrs.get("bundleName") or inherited_owner
+        kind = attrs.get("type")
+        if (target_bundle is None or owner == target_bundle) and kind not in ARKUI_CANVAS_TYPES and _has_area(attrs):
+            if (kind in ARKUI_SCROLL_AXES or (kind in ARKUI_EDITABLE_TYPES and "editable" not in attrs)
+                    or any(str(attrs.get(flag)).lower() == "true"
+                           for flag in ("clickable", "longClickable", "scrollable", "editable", "checkable"))):
+                return True
+        return any(actionable(child, owner) for child in node.get("children") or () if isinstance(child, dict))
+
+    find(root, "", True)
+    if top is not None and top_enabled and _has_area(top["attributes"]):
+        if any(actionable(child, target_bundle) for child in top.get("children") or () if isinstance(child, dict)):
+            return top
+    return None
+
+
+def _select_active_scope(root_dict: dict[str, Any], target_bundle: str) -> tuple[dict[str, Any], str]:
+    """Choose an owned window and retain its physical identity when scoping."""
+    windows: list[tuple[bool, dict[str, Any]]] = []
+
+    def find_windows(node: dict[str, Any], owner: str, depth: int) -> None:
+        attrs = node.get("attributes") or {}
+        if str(attrs.get("visible", "true")).lower() == "false":
+            return
+        owner = attrs.get("bundleName") or owner
+        if owner == target_bundle and attrs.get("type") in ("WindowScene", "Window", "root"):
+            windows.append((str(attrs.get("focused")).lower() == "true", node))
+        if depth < 2:
+            for child in node.get("children") or ():
+                if isinstance(child, dict):
+                    find_windows(child, owner, depth + 1)
+
+    find_windows(root_dict, "", 0)
+    window = max(reversed(windows), key=lambda item: item[0])[1] if windows else root_dict
+    # A sheet can be either inside its window or a separate top-level surface.
+    surface = window
+    siblings = root_dict.get("children") or []
+    for i, sibling in enumerate(siblings):
+        if sibling is window:
+            sheets = [node for node in siblings[i + 1:] if isinstance(node, dict)
+                      and (node.get("attributes") or {}).get("type") in ARKUI_MODAL_TYPES]
+            if sheets:
+                surface = {"children": [window, *sheets]}
+            break
+    modal = actionable_modal(surface, target_bundle)
+    if modal is None:
+        return window, ""
+    attrs = dict(modal.get("attributes") or {})
+    parent_attrs = window.get("attributes") or {}
+    for key in ("bundleName", "abilityName", "moduleName", "pagePath"):
+        if not attrs.get(key) and parent_attrs.get(key):
+            attrs[key] = parent_attrs[key]
+    attrs.setdefault("bundleName", target_bundle)  # owner verified during traversal
+    return {**modal, "attributes": attrs}, str(attrs.get("type") or "")
 
 
 def _enrich_scoped_dict(node: dict[str, Any], target_bundle: str) -> dict[str, Any]:
@@ -281,6 +335,17 @@ def _enrich_scoped_dict(node: dict[str, Any], target_bundle: str) -> dict[str, A
         if isinstance(ch, dict)
     ]
     return {"attributes": attrs, "children": children}
+
+
+def canonical_route_key(ability: str, page: str, modal: str, runtime: ArkUIRuntimeSignal | None) -> str:
+    """Add runtime distinctions only when they carry actual route evidence."""
+    stack = runtime.router_paths if runtime else ()
+    route = f"{ability}|page={'>'.join(stack) or page or 'unknown'}"
+    if runtime and runtime.normalized_nav:
+        route += "|nav=" + "|".join(runtime.normalized_nav)
+    if runtime and (runtime.overlay_sheets or runtime.overlay_modals or runtime.overlay_masks):
+        route += f"|ov={runtime.overlay_key}"
+    return f"{route}|modal={modal}"
 
 
 def build_scene_from_dict(
@@ -337,7 +402,7 @@ def build_scene_from_dict(
         checked = str(attrs.get("checked", "false")).lower() == "true"
         selected = str(attrs.get("selected", "false")).lower() == "true"
         enabled = str(attrs.get("enabled", "true")).lower() != "false"
-        editable = wtype in ("TextInput", "TextArea", "Search") or str(attrs.get("editable", "false")).lower() == "true"
+        editable = str(attrs.get("editable", wtype in ARKUI_EDITABLE_TYPES)).lower() == "true"
         focused = str(attrs.get("focused", "false")).lower() == "true"
 
         w = ArkUIWidget(
@@ -445,11 +510,7 @@ def build_scene_from_dict(
     )
     abstract_key = abstract_state.canonical_key()
 
-    # Canonical ArkUI route key (replaces Android Activity)
-    if runtime is not None:
-        route_key = f"{route_domain.ability}|{runtime.route_fingerprint}|modal={modal_type}"
-    else:
-        route_key = f"{route_domain.ability}|page={page_path or 'unknown'}|modal={modal_type}"
+    route_key = canonical_route_key(route_domain.ability, page_path, modal_type, runtime)
 
     struct_raw = f"page={page_path}|modal={modal_type}|" + "\n".join(
         sorted(tokens | all_repeat_templates)
@@ -468,7 +529,7 @@ def build_scene_from_dict(
     return ArkUIScene(
         bundle_name=target_bundle,
         ability_name=route_domain.ability,
-        page_path=page_path or "pages/Index",
+        page_path=page_path,
         modal_type=modal_type,
         route_key=route_key,
         structural_hash=structural_hash,

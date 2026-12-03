@@ -16,6 +16,7 @@ from .runtime import (
     parse_windows_for_bundle,
 )
 from .scene import (
+    ARKUI_EDITABLE_TYPES,
     ARKUI_MODAL_TYPES,
     ARKUI_REPEAT_ITEM_TYPES,
     ARKUI_SCROLL_AXES,
@@ -26,6 +27,8 @@ from .scene import (
     RouteDomain,
     StructuralDomain,
     _widen_repeat,
+    actionable_modal,
+    canonical_route_key,
     alpha_arkui,
     build_scene,
     build_scene_from_dict,
@@ -33,6 +36,7 @@ from .scene import (
 )
 
 __all__ = [
+    "ARKUI_EDITABLE_TYPES",
     "ARKUI_MODAL_TYPES",
     "ARKUI_REPEAT_ITEM_TYPES",
     "ARKUI_SCROLL_AXES",
@@ -50,6 +54,8 @@ __all__ = [
     "ShellArkUIProbe",
     "StructuralDomain",
     "_widen_repeat",
+    "actionable_modal",
+    "canonical_route_key",
     "alpha_arkui",
     "build_scene",
     "build_scene_from_dict",
