@@ -705,3 +705,28 @@ def test_physical_page_and_visible_scroll_bounds_in_p2_only():
     assert window["attributes"]["pagePath"] == "pages/Settings"
     button = window["children"][0]["children"][0]["attributes"]
     assert (button["abilityName"], button["bounds"]) == ("Reader", "[100,300][401,350]")
+
+
+def test_scaled_dialog_with_unscaled_descendant_needs_accessibility():
+    # Oniro's closing dialog reports the scaled column width (306 px) but
+    # pretends its button still extends to x=731 instead of x=679.
+    raw = _SAMPLE_INSPECTOR + """
+    |-> AlertDialog childSize:1
+      | width: 1080
+      | height: 2340
+      |-> Column childSize:1
+        | left: 387
+        | top: 1090
+        | width: 306
+        | height: 160
+        |-> Button childSize:0
+          | left: 403
+          | top: 1179
+          | width: 328
+          | height: 40
+          | clickable: 1
+"""
+    for semantic in (False, True):
+        assert IncrementalInspectorRefiner().synthesize(
+            raw, _BUNDLE, semantic_refinement=semantic
+        ) == (None, 0)

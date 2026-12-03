@@ -261,12 +261,13 @@ class IncrementalInspectorRefiner:
             ability_token = signal.physical_ability
             page_token = signal.physical_page
         interactive_count = 0
-        has_external_tree = False
+        needs_accessibility = False
         modal_counts: dict[int, int] = {}
 
         def convert(n: _RawInspNode, owner: str, page: str, ability: str, enabled: bool,
-                    clip: tuple[int, int, int, int]) -> dict[str, Any] | None:
-            nonlocal interactive_count, has_external_tree
+                    clip: tuple[int, int, int, int],
+                    modal_parent: tuple[int, int, int, int] | None = None) -> dict[str, Any] | None:
+            nonlocal interactive_count, needs_accessibility
             owner = n.attrs.get("bundleName") or owner
             page = n.attrs.get("pagePath") or page
             ability = n.attrs.get("abilityName") or ability
@@ -277,7 +278,17 @@ class IncrementalInspectorRefiner:
             # The inspector sees the hosting surface, not controls inside the
             # other process (e.g. an embedded notification permission dialog).
             if bounds and (n.wtype == "UIExtensionComponent" or n.attrs.get("childTree", "-1") != "-1"):
-                has_external_tree = True
+                needs_accessibility = True
+            # During a dialog scale transition Oniro can transform a container
+            # without applying its scale to the inspector rectangles below it.
+            # Overflow can also be intentional; only accessibility can distinguish
+            # the two. Never invent a scale factor from the child dimensions.
+            if modal_parent and bounds:
+                l, t, r, b = modal_parent
+                if bounds[0] < l or bounds[1] < t or bounds[2] > r or bounds[3] > b:
+                    needs_accessibility = True
+            if modal_parent or n.wtype in ARKUI_MODAL_TYPES:
+                modal_parent = bounds
             before = interactive_count
             enabled = enabled and attrs["enabled"] == "true"
             # These containers clip scrolling content; a row beneath the bottom
@@ -293,7 +304,7 @@ class IncrementalInspectorRefiner:
                     repeat_seen += 1
                     if repeat_seen > self._max_repeat:
                         continue
-                conv = convert(ch, owner, page, ability, enabled, clip)
+                conv = convert(ch, owner, page, ability, enabled, clip, modal_parent)
                 if conv is not None:
                     children_out.append(conv)
 
@@ -331,7 +342,7 @@ class IncrementalInspectorRefiner:
             else:
                 converted_children.append(node)
 
-        if has_external_tree or not converted_children or interactive_count == 0:
+        if needs_accessibility or not converted_children or interactive_count == 0:
             return None, 0
 
         if len(self._node_cache) > 8192:
