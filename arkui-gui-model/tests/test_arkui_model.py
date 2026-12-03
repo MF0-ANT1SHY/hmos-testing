@@ -645,3 +645,21 @@ def test_empty_startup_inspector_reprobes_native_window():
     assert "btn_go" in obs.dump_layout().output
     assert obs.stats.opaque_bypasses == 0
     inner.dump_layout.assert_called_once()
+
+def test_flutter_virtual_buttons_do_not_reenable_the_native_inspector():
+    inner, probe = Mock(), Mock()
+    sig = ArkUIRuntimeSignal(win_id=64)
+    probe.probe_fused.side_effect = [(sig, ""), (sig, _SAMPLE_INSPECTOR)]
+    doc = _canvas_doc()
+    window = doc["children"][0]
+    button = {"attributes": {"type": "Button", "clickable": "true", "bounds": "[2,2][8,8]"}}
+    window["children"][0]["children"] = [button]
+    obs = configure_observation(inner, probe, _BUNDLE)
+    inner.dump_layout.side_effect = lambda: ShellResult(0, json.dumps(doc))
+    obs.dump_layout()
+    assert json.loads(obs.dump_layout().output)["children"] == [window]
+    # A native button beside (not inside) the canvas reopens the fast path.
+    window["children"].append(button)
+    obs.dump_layout()
+    obs.dump_layout()
+    assert (probe.probe_fused.call_count, obs.stats.opaque_bypasses) == (2, 2)

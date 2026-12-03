@@ -33,7 +33,7 @@ from testing_core import (
 
 from .inspector import IncrementalInspectorRefiner
 from .runtime import ArkUILightweightProbe, ArkUIRuntimeSignal
-from .scene import ARKUI_CANVAS_TYPES, build_scene_from_dict
+from .scene import ARKUI_CANVAS_TYPES, ARKUI_EDITABLE_TYPES, ARKUI_SCROLL_AXES
 
 
 @dataclass
@@ -97,6 +97,27 @@ def _owned_window(doc: dict[str, Any], bundle: str, win_id: str | None) -> dict[
         if attrs.get("bundleName") == bundle and (not win_id or str(attrs.get("windowId") or attrs.get("hostWindowId") or win_id) == win_id):
             return node
     return None
+
+
+def _canvas_only(window: dict[str, Any], bundle: str) -> bool:
+    """Ignore virtual accessibility children the ArkUI inspector cannot see."""
+    stack = [window]
+    canvas = False
+    while stack:
+        node = stack.pop()
+        attrs = node.get("attributes") or {}
+        if attrs.get("bundleName", bundle) not in ("", bundle) or str(attrs.get("visible")).lower() == "false":
+            continue
+        kind = attrs.get("type", "")
+        if kind in ARKUI_CANVAS_TYPES:
+            canvas = True
+            continue
+        if (kind in ARKUI_SCROLL_AXES or kind in ARKUI_EDITABLE_TYPES
+                or any(str(attrs.get(key)).lower() == "true"
+                       for key in ("clickable", "longClickable", "checkable", "scrollable", "editable"))):
+            return False
+        stack.extend(child for child in node.get("children", ()) if isinstance(child, dict))
+    return canvas
 
 
 class ArkUIObservingDevice:
@@ -183,11 +204,10 @@ class ArkUIObservingDevice:
             if self._lazy:
                 # A startup/transition can expose an empty inspector in a native
                 # window. Only latch the bypass while full trees confirm a canvas.
-                scene = build_scene_from_dict(window, self._bundle)
-                opaque = (any(w.widget_type in ARKUI_CANVAS_TYPES for w in scene.widgets)
-                          and all(w.widget_type in ARKUI_CANVAS_TYPES for w in scene.interactive_widgets))
                 attrs = window["attributes"]
-                self._opaque_fallback = str(attrs.get("windowId") or attrs.get("hostWindowId") or "") if opaque else None
+                self._opaque_fallback = None
+                if _canvas_only(window, self._bundle):
+                    self._opaque_fallback = str(attrs.get("windowId") or attrs.get("hostWindowId") or "")
             if sig is not None:
                 self._record_signal(sig)
                 if self._semantic:
