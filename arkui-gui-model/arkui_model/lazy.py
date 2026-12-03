@@ -94,7 +94,7 @@ def _owned_window(doc: dict[str, Any], bundle: str, win_id: str | None) -> dict[
             focused.append(node)
     for node in focused or visible:
         attrs = node.get("attributes") or {}
-        if attrs.get("bundleName") == bundle and (not win_id or str(attrs.get("windowId", win_id)) == win_id):
+        if attrs.get("bundleName") == bundle and (not win_id or str(attrs.get("windowId") or attrs.get("hostWindowId") or win_id) == win_id):
             return node
     return None
 
@@ -136,8 +136,6 @@ class ArkUIObservingDevice:
         self._dirty_after_input = False
         self.latest_signal = None
         self._refiner.clear_cache()
-        if hasattr(self._probe, "invalidate"):
-            self._probe.invalidate(self._bundle)
 
     def _record_signal(self, sig: ArkUIRuntimeSignal) -> None:
         self.latest_signal = sig
@@ -181,18 +179,20 @@ class ArkUIObservingDevice:
         window = _owned_window(doc, self._bundle, win_id) if isinstance(doc, dict) else None
         if window is None:
             self._invalidate()
-        elif sig is not None:
-            self._record_signal(sig)
-            if self._semantic:
-                doc["__arkui_runtime__"] = sig.to_dict()
-                return ShellResult(0, json.dumps(doc, separators=(",", ":"), ensure_ascii=False))
-        elif self._opaque_fallback is None:
-            # Headerless/failed inspectors are never actionable evidence. A full
-            # tree can independently identify an owned, canvas-only window.
-            scene = build_scene_from_dict(window, self._bundle)
-            if (any(w.widget_type in ARKUI_CANVAS_TYPES for w in scene.widgets)
-                    and all(w.widget_type in ARKUI_CANVAS_TYPES for w in scene.interactive_widgets)):
-                self._opaque_fallback = str(window["attributes"].get("windowId", ""))
+        else:
+            if self._lazy:
+                # A startup/transition can expose an empty inspector in a native
+                # window. Only latch the bypass while full trees confirm a canvas.
+                scene = build_scene_from_dict(window, self._bundle)
+                opaque = (any(w.widget_type in ARKUI_CANVAS_TYPES for w in scene.widgets)
+                          and all(w.widget_type in ARKUI_CANVAS_TYPES for w in scene.interactive_widgets))
+                attrs = window["attributes"]
+                self._opaque_fallback = str(attrs.get("windowId") or attrs.get("hostWindowId") or "") if opaque else None
+            if sig is not None:
+                self._record_signal(sig)
+                if self._semantic:
+                    doc["__arkui_runtime__"] = sig.to_dict()
+                    return ShellResult(0, json.dumps(doc, separators=(",", ":"), ensure_ascii=False))
         return res
 
     def _runtime_sample(self) -> ArkUIRuntimeSignal | None:
@@ -263,7 +263,6 @@ class ArkUIObservingDevice:
 
         # Owned but no actionable inspector children: use live full trees
         # until the next lifecycle transition, never a flags/count cache.
-        self._opaque_fallback = str(sig.win_id)
         self._last_raw_json = self._last_inspector = self._last_exact_tx = ""
 
         return self._finish_full(self._full_dump(), sig)

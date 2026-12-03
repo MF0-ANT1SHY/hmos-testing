@@ -313,65 +313,33 @@ def header_field(header: str, field: str) -> str:
     return match[1] if match else ""
 
 
-def _dump_command(wid: int, sections: list[str]) -> str:
-    commands = [f"hidumper -s WindowManagerService -a '-w {wid} -{section}'" for section in sections]
-    if len(commands) == 1:
-        return commands[0]
-
-    # Separate files keep large inspector output from blocking or interleaving
-    # with the small sections. Wait for every child, even if one fails.
-    lines = [
-        'dir=/data/local/tmp/arkui-probe-$$',
-        'umask 077',
-        'mkdir "$dir" || exit 1',
-        "trap 'rm -rf \"$dir\"' EXIT",
-        "trap 'exit 1' HUP INT TERM",
+def _dump_command(sections: list[str]) -> str:
+    # Per-window dumps share an ArkUI response channel. Concurrent commands
+    # can receive another section's answer (or time out) even with separate files.
+    # This build supplies IsVisible, but not IsFocused, in its window header.
+    commands = [
+        """wid=$(hidumper -s WindowManagerService -a -a | sed -n 's/^Focus window:[[:space:]]*//p')""",
+        """case "$wid" in ''|*[!0-9]*) exit 1;; esac""",
+        'echo "$wid"',
     ]
-    for i, command in enumerate(commands):
-        lines.extend([f'{command} > "$dir/{i}" &', f'pid{i}=$!'])
-    lines.append('status=0')
-    lines.extend(f'wait "$pid{i}" || status=1' for i in range(len(commands)))
-    lines.append('[ "$status" = 0 ] || exit 1')
-    for i in range(len(commands)):
+    for i, section in enumerate(sections):
         if i:
-            lines.append(f"printf '\\n%s\\n' '{_SECTION_SEPARATOR}'")
-        lines.append(f'cat "$dir/{i}" || exit 1')
-    return "\n".join(lines)
+            commands.append(f"printf '\\n%s\\n' '{_SECTION_SEPARATOR}'")
+        commands.append(f'hidumper -s WindowManagerService -a "-w $wid -{section}" || exit 1')
+    return "\n".join(commands)
 
 
 class ShellArkUIProbe:
-    """User-glue probe querying ArkUI runtime state in a single shell RPC after window resolution."""
+    """Read the focused window and its requested ArkUI sections in one shell RPC."""
 
     def __init__(self, device: Any) -> None:
         self._device = device
-        self._cached_wid: dict[str, int] = {}
-
-    def _resolve_wid(self, target_bundle: str) -> tuple[int | None, bool]:
-        win_res = self._device.dump_windows()
-        if win_res.exit_code != 0 or not win_res.output:
-            return None, False
-        # Window names are not necessarily bundle suffixes. Probe the focused
-        # ID when available; its hidumper header, not its name, proves ownership.
-        focus = re.search(r"Focus window:\s*(\d+)", win_res.output)
-        if focus:
-            wid, in_fg = int(focus[1]), True
-        else:
-            wid, in_fg = parse_windows_for_bundle(win_res.output, target_bundle)
-        if in_fg and wid is not None:
-            self._cached_wid[target_bundle] = wid
-        return wid, in_fg
 
     def probe(self, target_bundle: str, *, include_visual: bool = False) -> ArkUIRuntimeSignal | None:
         signal, _ = self.probe_fused(target_bundle, include_inspector=False)
         if include_visual and signal is not None and signal.in_foreground:
             return replace(signal, frame_dhash=self.capture_local_guard(target_bundle, signal.win_id))
         return signal
-
-    def invalidate(self, target_bundle: str | None = None) -> None:
-        if target_bundle is None:
-            self._cached_wid.clear()
-        else:
-            self._cached_wid.pop(target_bundle, None)
 
     def probe_fused(
         self,
@@ -382,41 +350,35 @@ class ShellArkUIProbe:
     ) -> tuple[ArkUIRuntimeSignal | None, str]:
         """Single-RPC fused acquisition of ArkUI runtime evidence and/or `-inspector` tree.
 
-        Requested sections run concurrently and are returned in request order.
-        Never performs implicit in-call retries on failure; invalidates cached wid for next step.
+        Resolve focus afresh and serialize requests to the same window in the guest.
         """
-        wid = self._cached_wid.get(target_bundle)
-        in_fg = True
-        if wid is None:
-            wid, in_fg = self._resolve_wid(target_bundle)
-            if wid is None:
-                return ArkUIRuntimeSignal(win_id=None, in_foreground=in_fg), ""
-
         sections = ["frontend", "navigation", "overlay"] if include_runtime else []
         if include_inspector:
             sections.append("inspector")
         if not sections:
             return None, ""
 
-        res = self._device.shell(_dump_command(wid, sections), timeout_s=5.0)
-        output = res.output or ""
+        res = self._device.shell(_dump_command(sections), timeout_s=5.0)
+        focus, _, output = (res.output or "").partition("\n")
+        if res.exit_code or not focus.strip().isdecimal():
+            return None, ""
+        wid = int(focus)
         parts = re.split(rf"^{_SECTION_SEPARATOR}\r?$", output, flags=re.MULTILINE) if len(sections) > 1 else [output]
-        if res.exit_code != 0 or len(parts) != len(sections):
-            self.invalidate(target_bundle)
+        if len(parts) != len(sections):
             return None, ""
 
         data = dict(zip(sections, parts))
+        in_fg = True
         for section, part in data.items():
             if section == "inspector" and include_runtime and not part.strip():
                 continue  # Owned runtime window, but no inspector tree.
             header = part.partition("|->")[0]
-            if header_field(header, "bundleName") != target_bundle:
-                self.invalidate(target_bundle)
+            reported_id = header_field(header, "WinId")
+            if (header_field(header, "bundleName") != target_bundle
+                    or (reported_id and reported_id != str(wid))):
                 return None, ""
             if any(header_field(header, key).lower() in ("false", "0") for key in ("IsVisible", "IsFocused")):
                 in_fg = False
-        if not in_fg:
-            self.invalidate(target_bundle)
         insp_raw = data.get("inspector", "")
         if include_runtime:
             pages = parse_frontend(data["frontend"])
@@ -449,14 +411,10 @@ class ShellArkUIProbe:
 
     def fetch_inspector_raw(self, target_bundle: str, win_id: int | None = None) -> str:
         """Fetch live ArkUI `-inspector` tree (~72ms median, includes exact bounds & flags)."""
-        wid = win_id if win_id is not None else self._cached_wid.get(target_bundle)
-        if wid is None:
+        sig, raw = self.probe_fused(target_bundle, include_runtime=False)
+        if sig is None or not sig.in_foreground or (win_id is not None and sig.win_id != win_id):
             return ""
-        res = self._device.shell(f"hidumper -s WindowManagerService -a '-w {wid} -inspector'", timeout_s=4.0)
-        if res.exit_code != 0 or header_field((res.output or "").partition("|->")[0], "bundleName") != target_bundle:
-            self.invalidate(target_bundle)
-            return ""
-        return res.output
+        return raw
 
     def capture_local_guard(self, target_bundle: str, win_id: int | None = None) -> str:
         """Fast (~72ms) on-device local widget feature hash via `hidumper -inspector` (zero screenshot transfer)."""

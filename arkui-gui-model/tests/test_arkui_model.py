@@ -259,6 +259,14 @@ def test_p1_abstract_interpretation_widen_repeat_and_distinctions():
     assert s_sheet.abstract_key != s1.abstract_key
 
 
+def _canvas_doc(page="Index"):
+    doc = _sample_arkui_doc(page=page)
+    doc["children"][0]["children"] = [
+        {"attributes": {"type": "XComponent", "bounds": "[0,0][1080,2340]"}}
+    ]
+    return doc
+
+
 def test_p2_four_ablation_arms_and_opaque_circuit_breaker():
     doc_json = json.dumps(_sample_arkui_doc())
 
@@ -336,6 +344,7 @@ def test_p2_four_ablation_arms_and_opaque_circuit_breaker():
     assert projected["children"][0]["attributes"]["pagePath"] == "pages/Index"
 
     # Opaque-surface circuit breaker: One empty inspector tree -> bypasses directly to inner.dump_layout()
+    doc_json = json.dumps(_canvas_doc())
     inner4 = _StubInner()
     probe4 = _StubProbe(["", "", ""], ["[1,1]", "[1,2]", "[1,3]"])
     obs4 = configure_observation(inner4, probe4, "com.example.demo", semantic_equivalence=True, lazy_observation=True)
@@ -363,22 +372,16 @@ Focus window: 64
     ("p2_only", ("inspector",)),
     ("p1_p2", ("frontend", "navigation", "overlay", "inspector")),
 ])
-def test_guest_probe_fans_out_in_one_rpc_and_parses_in_order(tmp_path, arm, sections):
-    # Each child waits for every sibling in *its* RPC before producing any
-    # output. Serial execution fails deterministically, without timing budgets.
+def test_guest_probe_serializes_one_windows_sections_in_one_rpc(tmp_path, arm, sections):
     hidumper = tmp_path / "hidumper"
     hidumper.write_text("""#!/bin/sh
+if [ "$4" = "-a" ]; then echo 'Focus window: 64'; exit; fi
+[ "${4% -*}" = '-w 64' ] || exit 1
 section=${4##*-}
-touch "$READY/$section"
-n=0
-while [ "$n" -lt 150 ]; do
-    set -- "$READY"/*
-    [ "$#" = "$COUNT" ] && break
-    n=$((n+1))
-    sleep 0.01
-done
-[ "$#" = "$COUNT" ] || exit 1
+mkdir "$READY/active" || exit 1
+echo "$section" >> "$READY/order"
 cat "$FIXTURES/$section"
+rmdir "$READY/active"
 [ "$FAIL" != "$section" ]
 """)
     hidumper.chmod(0o755)
@@ -389,8 +392,6 @@ cat "$FIXTURES/$section"
         "overlay": header + "SheetMapInfo\n Size: 2\n",
         "inspector": _SAMPLE_INSPECTOR,
     }
-    guest_tmp = tmp_path / "guest-tmp"
-    guest_tmp.mkdir()
     for section, output in outputs.items():
         (tmp_path / section).write_text(output)
 
@@ -402,7 +403,7 @@ cat "$FIXTURES/$section"
 
         def shell(cmd, *, timeout_s):
             proc = subprocess.run(
-                ["sh", "-c", cmd.replace("/data/local/tmp", str(guest_tmp))],
+                ["sh", "-c", cmd],
                 env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
                      "COUNT": str(len(sections)), "FIXTURES": str(tmp_path),
                      "READY": str(ready), "FAIL": failing_section},
@@ -417,7 +418,8 @@ cat "$FIXTURES/$section"
         else:
             signal, inspector = probe.probe_fused(_BUNDLE, include_runtime=arm == "p1_p2")
         device.shell.assert_called_once()
-        assert {path.name for path in ready.iterdir()} == set(sections)
+        order = (ready / "order").read_text().splitlines()
+        assert order == ([failing_section] if failing_section else list(sections))
         return signal, inspector
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -429,24 +431,24 @@ cat "$FIXTURES/$section"
             if "navigation" in sections:
                 assert sig.nav_destinations == ("| [Detail]{ Visible? Yes }",)
     assert observe("failed", sections[0]) == (None, "")
-    assert not list(guest_tmp.iterdir())
 
 
 @pytest.mark.parametrize("foreign", [
     _SAMPLE_INSPECTOR.replace(_BUNDLE, _BUNDLE + ".other"),
     _SAMPLE_INSPECTOR.replace("bundleName:" + _BUNDLE, "") + "\n  | bundleName:" + _BUNDLE,
 ])
-def test_cached_window_requires_exact_header_owner_on_each_section(foreign):
+def test_focused_window_requires_exact_header_owner_on_each_section(foreign):
     device = Mock()
     device.dump_windows.return_value = ShellResult(0, _WMS)
     probe = ShellArkUIProbe(device)
-    device.shell.return_value = ShellResult(0, _SAMPLE_INSPECTOR)
+    device.shell.return_value = ShellResult(0, "64\n" + _SAMPLE_INSPECTOR)
     assert probe.probe_fused(_BUNDLE, include_runtime=False)[0].win_id == 64
-    device.shell.return_value = ShellResult(0, "===ARKUI_SEP===".join([_SAMPLE_INSPECTOR] * 3 + [foreign]))
+    device.shell.return_value = ShellResult(0, "64\n" + "\n===ARKUI_SEP===\n".join([_SAMPLE_INSPECTOR] * 3 + [foreign]))
     assert probe.probe_fused(_BUNDLE) == (None, "")
-    device.shell.return_value = ShellResult(0, foreign)
+    device.shell.return_value = ShellResult(0, "64\n" + foreign)
     assert probe.probe_fused(_BUNDLE, include_runtime=False) == (None, "")
-    assert device.dump_windows.call_count == 2
+    device.shell.return_value = ShellResult(0, "85\nWinId: 64\n" + _SAMPLE_INSPECTOR)
+    assert probe.probe_fused(_BUNDLE, include_runtime=False) == (None, "")
 
 
 def test_p1_only_full_dump_and_probe_overlap():
@@ -506,7 +508,7 @@ def test_first_opaque_sample_bypasses_until_next_launch(semantic, inspector):
         (ArkUIRuntimeSignal(win_id=85), _SAMPLE_INSPECTOR),
     ]
     inner.dump_layout.side_effect = [
-        ShellResult(0, json.dumps(_sample_arkui_doc(page=page))) for page in ("First", "Second", "Third")
+        ShellResult(0, json.dumps(_canvas_doc(page))) for page in ("First", "Second", "Third")
     ]
     obs = configure_observation(inner, probe, _BUNDLE, semantic_equivalence=semantic)
     assert "btn_go" in obs.dump_layout().output
@@ -593,8 +595,8 @@ def test_opaque_bypass_reopens_on_new_window_without_relaunch():
     ]
     obs = configure_observation(inner, probe, _BUNDLE)
     for wid in (64, 85):
-        layout = _sample_arkui_doc()
-        layout["children"][0]["attributes"]["windowId"] = str(wid)
+        layout = _canvas_doc()
+        layout["children"][0]["attributes"]["hostWindowId"] = str(wid)
         inner.dump_layout.return_value = ShellResult(0, json.dumps(layout))
         assert json.loads(obs.dump_layout().output)["children"] == layout["children"]
     assert "btn_go" in obs.dump_layout().output
@@ -631,3 +633,15 @@ def test_headerless_flutter_inspector_needs_owned_full_tree_for_breaker():
     assert obs.dump_layout() == obs.dump_layout() == device.dump_layout.return_value
     assert obs.stats.opaque_bypasses == 1 and device.dump_layout.call_count == 2
     device.shell.assert_called_once()
+
+
+def test_empty_startup_inspector_reprobes_native_window():
+    sig = ArkUIRuntimeSignal(win_id=64)
+    inner, probe = Mock(), Mock()
+    probe.probe_fused.side_effect = [(sig, ""), (sig, _SAMPLE_INSPECTOR)]
+    inner.dump_layout.return_value = ShellResult(0, json.dumps(_sample_arkui_doc()))
+    obs = configure_observation(inner, probe, _BUNDLE)
+    obs.dump_layout()
+    assert "btn_go" in obs.dump_layout().output
+    assert obs.stats.opaque_bypasses == 0
+    inner.dump_layout.assert_called_once()
