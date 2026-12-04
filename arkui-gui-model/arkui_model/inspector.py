@@ -1,16 +1,12 @@
-"""Incremental ArkUI Inspector Synthesizer & Legacy-Model Refiner.
+"""ArkUI Inspector Synthesizer.
 
-Parses `hidumper -s WindowManagerService -a '-w <winId> -inspector'` (~72ms median,
-10.6x faster than `uitest dumpLayout`) in a single O(N) pass and synthesizes a
-canonical, semantically-refined `uitest`-compatible JSON tree so all 6 legacy
-Android testing tools (APE, AHATest, Fastbot2, Sapienz, Mole, Odin) benefit
-unconsciously from:
+Parses the focused window's ArkUI inspector dump in one pass and builds
+a `uitest`-compatible tree with:
   1. Single active foreground WindowScene (eliminates multi-window/focus aborts)
   2. Physical page/ability attributes kept separate from declarative route metadata
   3. Exact screen-absolute bounds `[left,top][left+width,top+height]` with zero
      stale-coordinate cache issues
-  4. Visible-only pruning, ArkUI `compid -> id`, inferred ArkUI scroll axes, and
-     homogeneous `ListItem`/`GridItem`/`FlowItem` sibling capping.
+  4. Visible-only pruning, ArkUI `compid -> id` and inferred ArkUI scroll axes.
 """
 
 from __future__ import annotations
@@ -22,7 +18,7 @@ from typing import Any
 
 from .runtime import ArkUIRuntimeSignal, header_field
 from .scene import (
-    ARKUI_CANVAS_TYPES, ARKUI_EDITABLE_TYPES, ARKUI_MODAL_TYPES, ARKUI_REPEAT_ITEM_TYPES,
+    ARKUI_CANVAS_TYPES, ARKUI_EDITABLE_TYPES, ARKUI_MODAL_TYPES,
     ARKUI_SCROLL_AXES, actionable_modal,
 )
 
@@ -113,18 +109,12 @@ def _bool_str(val: str | None, default: bool = False) -> str:
     return "true" if default else "false"
 
 
-class IncrementalInspectorRefiner:
-    """Incrementally synthesizes canonical refined `uitest`-format trees from `-inspector`."""
+class InspectorRefiner:
+    """Synthesizes canonical refined `uitest`-format trees from `-inspector`."""
 
-    def __init__(self, *, screen_w: int = 1080, screen_h: int = 2340, max_repeat_items: int | None = None) -> None:
+    def __init__(self, *, screen_w: int = 1080, screen_h: int = 2340) -> None:
         self._screen_w = screen_w
         self._screen_h = screen_h
-        self._max_repeat = max_repeat_items
-        # Incremental node cache: ArkUI node ID -> (raw_attr_fingerprint, refined_attrs_dict)
-        self._node_cache: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {}
-
-    def clear_cache(self) -> None:
-        self._node_cache.clear()
 
     def _build_node_attrs(
         self,
@@ -164,31 +154,6 @@ class IncrementalInspectorRefiner:
                 bounds = (x1, y1, x2, y2)
                 bounds_str = f"[{x1},{y1}][{x2},{y2}]"
 
-        nid = a.get("ID", "")
-        fp = (
-            node.wtype,
-            a.get("compid", ""),
-            a.get("text", ""),
-            a.get("accessibilityText", ""),
-            a.get("hint", ""),
-            bounds_str,
-            a.get("clickable", ""),
-            a.get("longclickable", ""),
-            a.get("scrollable", ""),
-            a.get("checkable", ""),
-            a.get("checked", ""),
-            a.get("selected", ""),
-            a.get("enabled", ""),
-            a.get("focused", ""),
-            bundle,
-            ability_token,
-            page_token,
-        )
-        if nid:
-            cached = self._node_cache.get(nid)
-            if cached is not None and cached[0] == fp:
-                return dict(cached[1]), bounds
-
         wtype = node.wtype
         clickable = _bool_str(a.get("clickable"), False)
         long_clickable = _bool_str(a.get("longclickable"), False)
@@ -227,9 +192,7 @@ class IncrementalInspectorRefiner:
             attrs["scrollDirection"] = axis
             attrs["listDirection"] = axis
 
-        if nid:
-            self._node_cache[nid] = (fp, attrs)
-        return dict(attrs), bounds
+        return attrs, bounds
 
     def synthesize(
         self,
@@ -298,12 +261,7 @@ class IncrementalInspectorRefiner:
                     return None
                 clip = bounds
             children_out: list[dict[str, Any]] = []
-            repeat_seen = 0
             for ch in n.children:
-                if self._max_repeat is not None and ch.wtype in ARKUI_REPEAT_ITEM_TYPES:
-                    repeat_seen += 1
-                    if repeat_seen > self._max_repeat:
-                        continue
                 conv = convert(ch, owner, page, ability, enabled, clip, modal_parent)
                 if conv is not None:
                     children_out.append(conv)
@@ -344,9 +302,6 @@ class IncrementalInspectorRefiner:
 
         if needs_accessibility or not converted_children or interactive_count == 0:
             return None, 0
-
-        if len(self._node_cache) > 8192:
-            self._node_cache.clear()
 
         win_scene: dict[str, Any] = {
             "attributes": {

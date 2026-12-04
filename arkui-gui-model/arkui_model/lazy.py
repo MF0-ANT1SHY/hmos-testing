@@ -31,7 +31,7 @@ from testing_core import (
     ShellResult,
 )
 
-from .inspector import IncrementalInspectorRefiner
+from .inspector import InspectorRefiner
 from .runtime import ArkUILightweightProbe, ArkUIRuntimeSignal
 from .scene import ARKUI_CANVAS_TYPES, ARKUI_EDITABLE_TYPES, ARKUI_SCROLL_AXES
 
@@ -138,25 +138,18 @@ class ArkUIObservingDevice:
         self._bundle = target_bundle
         self._semantic = semantic_equivalence
         self._lazy = lazy_observation
-        self._refiner = IncrementalInspectorRefiner(screen_w=screen_size[0], screen_h=screen_size[1])
+        self._refiner = InspectorRefiner(screen_w=screen_size[0], screen_h=screen_size[1])
 
         self.stats = LazyCacheStats()
         self.latest_signal: ArkUIRuntimeSignal | None = None
-        self._last_exact_tx: str = ""
-        self._last_raw_json: str = ""
+        self._last_synth: tuple[ArkUIRuntimeSignal, str, str] | None = None
         self._opaque_fallback: str | None = None
-        self._dirty_after_input = False
-        self._last_inspector = ""
 
     def _invalidate(self) -> None:
-        """Explicitly clear cached epoch state on ownership/session transitions or errors."""
-        self._last_exact_tx = ""
-        self._last_raw_json = ""
+        """Discard observation state on ownership/session transitions or errors."""
+        self._last_synth = None
         self._opaque_fallback = None
-        self._last_inspector = ""
-        self._dirty_after_input = False
         self.latest_signal = None
-        self._refiner.clear_cache()
 
     def _record_signal(self, sig: ArkUIRuntimeSignal) -> None:
         self.latest_signal = sig
@@ -253,19 +246,11 @@ class ArkUIObservingDevice:
                 return self._finish_full(res, None)
             return res
 
-        same_runtime = sig == self.latest_signal
         self._record_signal(sig)
-        if (
-            not self._dirty_after_input
-            and same_runtime
-            and sig.tx_flags
-            and sig.ui_node_count is not None
-            and sig.exact_tx_fingerprint == self._last_exact_tx
-            and insp_raw == self._last_inspector
-            and self._last_raw_json
-        ):
+        last = self._last_synth
+        if last is not None and sig == last[0] and insp_raw == last[1]:
             self.stats.hits_consecutive_tx += 1
-            return ShellResult(exit_code=0, output=self._last_raw_json)
+            return ShellResult(exit_code=0, output=last[2])
 
         ts0 = time.perf_counter()
         refined_doc, inter_cnt = self._refiner.synthesize(
@@ -275,16 +260,12 @@ class ArkUIObservingDevice:
         self.stats.synth_ms_total += (time.perf_counter() - ts0) * 1000
         if refined_doc is not None and inter_cnt:
             self.stats.hits_inspector_synth += 1
-            self._last_raw_json = json.dumps(refined_doc, separators=(",", ":"), ensure_ascii=False)
-            self._last_exact_tx = sig.exact_tx_fingerprint
-            self._last_inspector = insp_raw
-            self._dirty_after_input = False
-            return ShellResult(exit_code=0, output=self._last_raw_json)
+            raw = json.dumps(refined_doc, separators=(",", ":"), ensure_ascii=False)
+            # Only complete transaction evidence is eligible for reuse.
+            self._last_synth = (sig, insp_raw, raw) if sig.tx_flags and sig.ui_node_count is not None else None
+            return ShellResult(exit_code=0, output=raw)
 
-        # Owned but no actionable inspector children: use live full trees
-        # until the next lifecycle transition, never a flags/count cache.
-        self._last_raw_json = self._last_inspector = self._last_exact_tx = ""
-
+        self._last_synth = None
         return self._finish_full(self._full_dump(), sig)
 
     # ---- Delegate all other SemanticDevice methods transparently ----
@@ -319,7 +300,7 @@ class ArkUIObservingDevice:
         return self._inner.dispatch_intent(spec)
 
     def perform_input(self, action: InputAction) -> ShellResult:
-        self._dirty_after_input = True
+        self._last_synth = None
         return self._inner.perform_input(action)
 
     def capture_screenshot(self, path: Path | None = None) -> bytes:

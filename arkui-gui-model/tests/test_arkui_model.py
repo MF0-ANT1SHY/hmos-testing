@@ -16,7 +16,7 @@ from arkui_model import (
     ArkUIObservingDevice,
     ArkUIRouterPage,
     ArkUIRuntimeSignal,
-    IncrementalInspectorRefiner,
+    InspectorRefiner,
     ShellArkUIProbe,
     alpha_arkui,
     build_scene_from_dict,
@@ -454,6 +454,17 @@ def test_focused_window_requires_exact_header_owner_on_each_section(foreign):
     assert probe.probe_fused(_BUNDLE, include_runtime=False) == (None, "")
 
 
+@pytest.mark.parametrize("count, flags", [(None, "1"), (12, "")])
+def test_incomplete_transaction_is_never_reused(count, flags):
+    sig = ArkUIRuntimeSignal(win_id=64, ui_node_count=count, tx_flags=flags)
+    probe = Mock()
+    probe.probe_fused.return_value = sig, _SAMPLE_INSPECTOR
+    obs = configure_observation(Mock(), probe, _BUNDLE)
+    assert obs.dump_layout() == obs.dump_layout()
+    assert obs.stats.hits_consecutive_tx == 0
+    assert obs.stats.hits_inspector_synth == 2
+
+
 def test_p1_only_full_dump_and_probe_overlap():
     rendezvous = Barrier(2, timeout=3)
     full = _sample_arkui_doc()
@@ -550,7 +561,7 @@ def test_inspector_and_scene_only_scope_an_actionable_modal(visible, height, cli
 """
     sig = ArkUIRuntimeSignal(win_id=64, router_stack=(ArkUIRouterPage(1, "Home"), ArkUIRouterPage(2, "Book")),
                              overlay_sheets=1, nav_destinations=("Chapter",))
-    refiner = IncrementalInspectorRefiner()
+    refiner = InspectorRefiner()
     for semantic in (True, False):
         doc, count = refiner.synthesize(raw, _BUNDLE, sig, semantic_refinement=semantic)
         assert count > 0
@@ -620,7 +631,7 @@ def test_unusable_top_sheet_does_not_promote_an_older_sheet():
       | width: 0
       | height: 0
 """
-    doc, count = IncrementalInspectorRefiner().synthesize(raw, _BUNDLE)
+    doc, count = InspectorRefiner().synthesize(raw, _BUNDLE)
     assert count == 2 and "btn_go" in json.dumps(doc)
     assert not alpha_arkui(doc, _BUNDLE).modal_type
 
@@ -698,7 +709,7 @@ def test_physical_page_and_visible_scroll_bounds_in_p2_only():
     sig = ArkUIRuntimeSignal(viewport=(0, 39, 1080, 2340), physical_ability="Reader", physical_page="pages/Settings")
     raw = (_SAMPLE_INSPECTOR.replace("|-> Column", "|-> Scroll").replace("height: 2000", "height: 250")
            .replace("left: 100\n", "left: 100.8\n").replace("width: 300\n", "width: 300.7\n"))
-    doc, _ = IncrementalInspectorRefiner().synthesize(raw, _BUNDLE, sig, semantic_refinement=False)
+    doc, _ = InspectorRefiner().synthesize(raw, _BUNDLE, sig, semantic_refinement=False)
     assert "__arkui_runtime__" not in doc
     window, = doc["children"]
     assert window["attributes"]["bounds"] == "[0,39][1080,2340]"
@@ -727,6 +738,6 @@ def test_scaled_dialog_with_unscaled_descendant_needs_accessibility():
           | clickable: 1
 """
     for semantic in (False, True):
-        assert IncrementalInspectorRefiner().synthesize(
+        assert InspectorRefiner().synthesize(
             raw, _BUNDLE, semantic_refinement=semantic
         ) == (None, 0)
