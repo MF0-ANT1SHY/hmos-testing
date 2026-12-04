@@ -8,26 +8,26 @@
 
 ## Installation
 
-Install `testing-core`, the provider(s) you need, and whichever testing tool(s) you want to run. All v0.3 components are independently versioned and pin `testing-core>=0.3,<0.4`.
+Install `testing-core`, the provider(s) you need, and whichever testing tool(s) you want to run. The v0.4 Python suite targets `testing-core>=0.4,<0.5`. The physical-device provider is a separate v0.3 release and requires a separate environment.
 
 ```bash
 # 1. Core contracts
-pip install "testing-core @ git+https://github.com/MF0-ANT1SHY/harmony-device-kit.git@v0.3.0"
+pip install "testing-core @ git+https://github.com/MF0-ANT1SHY/harmony-device-kit.git@v0.4.0"
 
-# 2. Device provider (choose one or both)
-pip install "hmos-real-device @ git+https://github.com/MF0-ANT1SHY/hmos-real-device.git@v0.3.0"
-pip install "hmos-fleet @ git+https://github.com/MF0-ANT1SHY/hmos-fleet.git@v0.3.0"
+# 2. Shared ArkUI model and virtual device provider
+pip install "arkui-gui-model @ git+https://github.com/MF0-ANT1SHY/hmos-testing.git@v0.4.0#subdirectory=arkui-gui-model"
+pip install "hmos-fleet @ git+https://github.com/MF0-ANT1SHY/hmos-fleet.git@v0.4.0"
 
 # 3. Testing tools (install the ones you need)
-pip install "harmony-ape @ git+https://github.com/MF0-ANT1SHY/ape-hmos.git@v0.3.3"
-pip install "odin-hos @ git+https://github.com/MF0-ANT1SHY/odin-hmos.git@v0.3.1"
-pip install "ahatest-harmony @ git+https://github.com/MF0-ANT1SHY/ahafuzz-hmos.git@v0.3.0"
-pip install "fastbot2-harmony @ git+https://github.com/MF0-ANT1SHY/fastbot2-hmos.git@v0.3.1"
-pip install "sapienz-harmony @ git+https://github.com/MF0-ANT1SHY/sapienz-hmos.git@v0.3.0"
-pip install "harmonymole @ git+https://github.com/MF0-ANT1SHY/mole-hmos.git@v0.3.0"
+pip install "harmony-ape @ git+https://github.com/MF0-ANT1SHY/ape-hmos.git@v0.4.0"
+pip install "odin-hos @ git+https://github.com/MF0-ANT1SHY/odin-hmos.git@v0.4.0"
+pip install "ahatest-harmony @ git+https://github.com/MF0-ANT1SHY/ahafuzz-hmos.git@v0.4.0"
+pip install "fastbot2-harmony @ git+https://github.com/MF0-ANT1SHY/fastbot2-hmos.git@v0.4.0"
+pip install "sapienz-harmony @ git+https://github.com/MF0-ANT1SHY/sapienz-hmos.git@v0.4.0"
+pip install "harmonymole @ git+https://github.com/MF0-ANT1SHY/mole-hmos.git@v0.4.0"
 ```
 
-> **Note:** `ahatest-harmony` depends on `harmony-ape>=0.3,<0.4`. `odin-hos` has an optional `[ape]` extra if you use its APE trace producer.
+> **Note:** `ahatest-harmony` depends on `harmony-ape>=0.4,<0.5`. `odin-hos` has an optional `[ape]` extra if you use its APE trace producer.
 
 ## Minimal End-to-End Example
 
@@ -41,12 +41,12 @@ A complete run has four steps in your driver script (user glue):
 ```python
 from pathlib import Path
 from testing_core import Budget, Device, Target
-from hmos_real_device import create_provider
+from hmos_fleet import create_general_provider
 import ape
 
 from my_parsers import HarmonyParser  # see Writing-Parsers-and-Glue
 
-provider = create_provider({"udid": "YOUR_DEVICE_UDID", "hdc_bin": "hdc"})
+provider = create_general_provider({"fleet_bin": "hmos-fleet", "hdc_bin": "hdc"})
 lease = provider.acquire(ttl_s=1800, timeout_s=60.0)
 try:
     device = Device(lease)

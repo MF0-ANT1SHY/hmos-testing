@@ -12,7 +12,7 @@ Testing Tools SHALL depend only on Core contracts, Core data types, other Testin
 
 ## 3. Keep Core Minimal and Stable
 
-Core SHALL provide only: the Tool contract, the Parser Protocol and parsed data types, the semantic primitive contract, the device transport contract, standard errors, the single semantic-to-command mapping, a FakeDevice, and the conformance suite. Core SHALL NOT contain parser implementations, composite operations, waiting or polling policy, device acquisition or scheduling, provider loading, device-type branches, tool-specific logic, or Fleet logic. Core starts at 0.3.0. While Core is on 0.x, any change to a primitive, a parsed data type, or the Tool contract SHALL increment the minor version (for example, 0.3 to 0.4). Patch releases are for compatible fixes only.
+Core SHALL provide only: the Tool contract, the Parser Protocol and parsed data types, the semantic primitive contract, the device transport contract, standard errors, the single semantic-to-command mapping, a FakeDevice, and the conformance suite. Core SHALL NOT contain parser implementations, composite operations, waiting or polling policy, device acquisition or scheduling, provider loading, device-type branches, tool-specific logic, or Fleet logic. The current suite release targets Core 0.4.0. While Core is on 0.x, any change to a primitive, a parsed data type, or the Tool contract SHALL increment the minor version (for example, 0.4 to 0.5). Patch releases are for compatible fixes only.
 
 ## 4. Preserve Device Equivalence
 
@@ -44,7 +44,9 @@ The contract version is the Python API version, not a pinned Git revision. The s
 
 | Repository | Responsibility | Target Core API |
 |---|---|---|
-| `harmony-device-kit` | Publishes `testing_core` | 0.3.x |
-| `hmos-real-device`, `hmos-fleet` | Physical and virtual device transports | >=0.3,<0.4 |
+| `harmony-device-kit` | Publishes `testing_core` | 0.4.x |
+| `hmos-fleet` | Virtual device transport | >=0.4,<0.5 |
+| `hmos-testing/arkui-gui-model` | Public ArkUI scene and observation API | >=0.4,<0.5 |
+| `hmos-real-device` (separate v0.3 release) | Physical device transport | >=0.3,<0.4 |
 | `HarmonyEmulator` | Emulator images and guest behavior | No Python Core dependency |
-| `ape-hmos`, `ahafuzz-hmos`, `odin-hmos`, `fastbot2-hmos`, `sapienz-hmos`, `mole-hmos` | Independently released testing tools | >=0.3,<0.4 |
+| `ape-hmos`, `ahafuzz-hmos`, `odin-hmos`, `fastbot2-hmos`, `sapienz-hmos`, `mole-hmos` | Testing tools (also consume the public ArkUI model API) | >=0.4,<0.5 |

@@ -8,7 +8,7 @@ Welcome to the **HMOS Testing** documentation. This framework provides a modular
 flowchart TB
     Glue["User Glue<br/>(Parser implementation, CLI, device acquisition, extensions)"]
     Tools["Testing Tools<br/>(APE, Odin, AHATest, Fastbot2, Sapienz, HarmonyMole)"]
-    Core["testing_core (0.3.x)<br/>(Semantic primitives, Tool & Parser contracts, FakeDevice)"]
+    Core["testing_core (0.4.x)<br/>(Semantic primitives, Tool & Parser contracts, FakeDevice)"]
     Providers["Device Providers<br/>(hmos-real-device, hmos-fleet)"]
     Targets["Targets<br/>(Physical HarmonyOS devices, General & Ascend emulators)"]
 
@@ -30,20 +30,21 @@ run(device: SemanticDevice, parsers: Parser, target: Target, budget: Budget, out
 - **Testing Tools** own test generation, exploration, replay, and analysis logic. Any capability beyond the semantic primitives is declared as an explicit extension `Protocol`.
 - **User Glue** (your driver script) acquires a device from a provider, supplies a `Parser` implementation, injects any optional tool extensions, and calls `tool.run(...)`.
 
-## Components (v0.3 Release)
+## Components (v0.4 suite and separate physical provider)
 
 | Repository | Package | Release | Role |
 |---|---|---|---|
-| `harmony-device-kit` | `testing-core` | `v0.3.0` | Core contracts, `Device`, `FakeDevice`, conformance suite |
+| `hmos-testing/arkui-gui-model` | `arkui-gui-model` | `v0.4.0` | ArkUI scene modeling and observation |
+| `harmony-device-kit` | `testing-core` | `v0.4.0` | Core contracts, `Device`, `FakeDevice`, conformance suite |
 | `hmos-real-device` | `hmos-real-device` | `v0.3.0` | Physical HarmonyOS device provider (HDC / SSH tunnel) |
-| `hmos-fleet` | `hmos-fleet` | `v0.3.0` | Virtual emulator lease provider (General & Ascend) |
-| `HarmonyEmulator` | — | `v0.3.0` | Emulator images and guest runtime |
-| `ape-hmos` | `harmony-ape` | `v0.3.3` | Dynamic GUI abstraction & SATA exploration (APE) |
-| `odin-hmos` | `odin-hos` | `v0.3.1` | GUI trace replay and bloat/performance comparison (Odin) |
-| `ahafuzz-hmos` | `ahatest-harmony` | `v0.3.0` | Want-aware GUI & component testing (AHATest) |
-| `fastbot2-hmos` | `fastbot2-harmony` | `v0.3.1` | Model-based RL GUI testing (Fastbot2) |
-| `sapienz-hmos` | `sapienz-harmony` | `v0.3.0` | Multi-objective NSGA-II GUI testing (Sapienz) |
-| `mole-hmos` | `harmonymole` | `v0.3.0` | Attribute-sensitive reachability & directed replay (HarmonyMole) |
+| `hmos-fleet` | `hmos-fleet` | `v0.4.0` | Virtual emulator lease provider (General & Ascend) |
+| `HarmonyEmulator` | — | `v0.4.0` | Emulator images and guest runtime |
+| `ape-hmos` | `harmony-ape` | `v0.4.0` | Dynamic GUI abstraction & SATA exploration (APE) |
+| `odin-hmos` | `odin-hos` | `v0.4.0` | GUI trace replay and bloat/performance comparison (Odin) |
+| `ahafuzz-hmos` | `ahatest-harmony` | `v0.4.0` | Want-aware GUI & component testing (AHATest) |
+| `fastbot2-hmos` | `fastbot2-harmony` | `v0.4.0` | Model-based RL GUI testing (Fastbot2) |
+| `sapienz-hmos` | `sapienz-harmony` | `v0.4.0` | Multi-objective NSGA-II GUI testing (Sapienz) |
+| `mole-hmos` | `harmonymole` | `v0.4.0` | Attribute-sensitive reachability & directed replay (HarmonyMole) |
 
 ## Documentation Map
 
