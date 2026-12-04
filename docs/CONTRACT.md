@@ -8,7 +8,7 @@ Each component SHALL implement only its assigned responsibilities. Core owns the
 
 ## 2. Depend Only on Public Contracts
 
-Testing Tools SHALL depend only on Core contracts, Core data types, other Testing Tools, and extension Protocols they declare themselves. Core SHALL use the device transport contract. Providers SHALL implement the device transport contract. Components SHALL NOT depend on private interfaces or implementation details of other components. Tools SHALL NOT depend on device identifiers, connection details, HDC commands, shell access, or Fleet APIs. Only user glue MAY use the Core shell escape hatch. A Tool that needs a capability beyond the semantic primitives SHALL declare it as an extension Protocol that user glue implements and injects.
+Testing Tools SHALL depend only on Core contracts, Core data types, the public ArkUI scene API, other Testing Tools, and extension Protocols they declare themselves. Core SHALL use the device transport contract. Providers SHALL implement the device transport contract. Components SHALL NOT depend on private interfaces or implementation details of other components. Tools SHALL NOT depend on device identifiers, connection details, HDC commands, shell access, or Fleet APIs. Only user glue MAY use the Core shell escape hatch. A Tool that needs a capability beyond the semantic primitives SHALL declare it as an extension Protocol that user glue implements and injects.
 
 ## 3. Keep Core Minimal and Stable
 
