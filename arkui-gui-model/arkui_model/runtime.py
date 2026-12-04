@@ -72,19 +72,6 @@ class ArkUIRuntimeSignal:
     def overlay_key(self) -> str:
         return f"S{self.overlay_sheets}M{self.overlay_modals}K{self.overlay_masks}"
 
-    @property
-    def route_fingerprint(self) -> str:
-        r_stack = ">".join(self.router_paths) if self.router_paths else self.router_top
-        return f"fe={r_stack}|nav={'|'.join(self.normalized_nav)}|ov={self.overlay_key}"
-
-    @property
-    def exact_tx_fingerprint(self) -> str:
-        return f"{self.route_fingerprint}|w={self.win_id}|cnt={self.ui_node_count}|tx={self.tx_flags}"
-
-    @property
-    def cache_bucket_key(self) -> str:
-        return f"{self.route_fingerprint}|w={self.win_id}|cnt={self.ui_node_count}"
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "win_id": self.win_id,
