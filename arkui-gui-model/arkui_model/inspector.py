@@ -116,11 +116,13 @@ def _bool_str(val: str | None, default: bool = False) -> str:
 class IncrementalInspectorRefiner:
     """Incrementally synthesizes canonical refined `uitest`-format trees from `-inspector`."""
 
-    def __init__(self, *, screen_w: int = 1080, screen_h: int = 2340, max_repeat_items: int | None = None) -> None:
+    def __init__(self, *, screen_w: int = 1080, screen_h: int = 2340, max_repeat_items: int | None = None,
+                 enable_node_cache: bool = True) -> None:
         self._screen_w = screen_w
         self._screen_h = screen_h
         self._max_repeat = max_repeat_items
         # Incremental node cache: ArkUI node ID -> (raw_attr_fingerprint, refined_attrs_dict)
+        self._enable_node_cache = enable_node_cache
         self._node_cache: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {}
 
     def clear_cache(self) -> None:
@@ -164,27 +166,27 @@ class IncrementalInspectorRefiner:
                 bounds = (x1, y1, x2, y2)
                 bounds_str = f"[{x1},{y1}][{x2},{y2}]"
 
-        nid = a.get("ID", "")
-        fp = (
-            node.wtype,
-            a.get("compid", ""),
-            a.get("text", ""),
-            a.get("accessibilityText", ""),
-            a.get("hint", ""),
-            bounds_str,
-            a.get("clickable", ""),
-            a.get("longclickable", ""),
-            a.get("scrollable", ""),
-            a.get("checkable", ""),
-            a.get("checked", ""),
-            a.get("selected", ""),
-            a.get("enabled", ""),
-            a.get("focused", ""),
-            bundle,
-            ability_token,
-            page_token,
-        )
+        nid = a.get("ID", "") if self._enable_node_cache else ""
         if nid:
+            fp = (
+                node.wtype,
+                a.get("compid", ""),
+                a.get("text", ""),
+                a.get("accessibilityText", ""),
+                a.get("hint", ""),
+                bounds_str,
+                a.get("clickable", ""),
+                a.get("longclickable", ""),
+                a.get("scrollable", ""),
+                a.get("checkable", ""),
+                a.get("checked", ""),
+                a.get("selected", ""),
+                a.get("enabled", ""),
+                a.get("focused", ""),
+                bundle,
+                ability_token,
+                page_token,
+            )
             cached = self._node_cache.get(nid)
             if cached is not None and cached[0] == fp:
                 return dict(cached[1]), bounds

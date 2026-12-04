@@ -475,6 +475,21 @@ def test_p1_only_full_dump_and_probe_overlap():
     assert doc == full and obs.stats.full_uitest_dumps == 1
 
 
+@pytest.mark.parametrize("tx", [False, True])
+@pytest.mark.parametrize("nodes", [False, True])
+def test_optional_caches_do_not_change_layout(tx, nodes):
+    probe = Mock()
+    probe.probe_fused.return_value = (
+        ArkUIRuntimeSignal(win_id=64, ui_node_count=42, tx_flags="[100,1]"), _SAMPLE_INSPECTOR
+    )
+    reference = configure_observation(Mock(), probe, _BUNDLE).dump_layout()
+    obs = configure_observation(Mock(), probe, _BUNDLE, enable_tx_cache=tx, enable_node_cache=nodes)
+    assert obs.dump_layout() == obs.dump_layout() == reference
+    assert obs.stats.hits_consecutive_tx == int(tx)
+    assert bool(obs._refiner._node_cache) == nodes
+    assert bool(obs._last_raw_json) == tx
+
+
 @pytest.mark.parametrize("semantic", [False, True])
 def test_tx_reuse_only_on_unchanged_poll(semantic):
     sig = ArkUIRuntimeSignal(win_id=64, ui_node_count=42, tx_flags="[100,1]")

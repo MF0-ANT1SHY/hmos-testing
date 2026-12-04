@@ -131,6 +131,8 @@ class ArkUIObservingDevice:
         *,
         semantic_equivalence: bool = True,
         lazy_observation: bool = True,
+        enable_tx_cache: bool = True,
+        enable_node_cache: bool = True,
         screen_size: tuple[int, int] = (1080, 2340),
     ) -> None:
         self._inner = inner
@@ -138,7 +140,10 @@ class ArkUIObservingDevice:
         self._bundle = target_bundle
         self._semantic = semantic_equivalence
         self._lazy = lazy_observation
-        self._refiner = IncrementalInspectorRefiner(screen_w=screen_size[0], screen_h=screen_size[1])
+        self._enable_tx_cache = enable_tx_cache
+        self._refiner = IncrementalInspectorRefiner(
+            screen_w=screen_size[0], screen_h=screen_size[1], enable_node_cache=enable_node_cache
+        )
 
         self.stats = LazyCacheStats()
         self.latest_signal: ArkUIRuntimeSignal | None = None
@@ -253,7 +258,7 @@ class ArkUIObservingDevice:
                 return self._finish_full(res, None)
             return res
 
-        same_runtime = sig == self.latest_signal
+        same_runtime = self._enable_tx_cache and sig == self.latest_signal
         self._record_signal(sig)
         if (
             not self._dirty_after_input
@@ -275,11 +280,13 @@ class ArkUIObservingDevice:
         self.stats.synth_ms_total += (time.perf_counter() - ts0) * 1000
         if refined_doc is not None and inter_cnt:
             self.stats.hits_inspector_synth += 1
-            self._last_raw_json = json.dumps(refined_doc, separators=(",", ":"), ensure_ascii=False)
-            self._last_exact_tx = sig.exact_tx_fingerprint
-            self._last_inspector = insp_raw
-            self._dirty_after_input = False
-            return ShellResult(exit_code=0, output=self._last_raw_json)
+            raw = json.dumps(refined_doc, separators=(",", ":"), ensure_ascii=False)
+            if self._enable_tx_cache:
+                self._last_raw_json = raw
+                self._last_exact_tx = sig.exact_tx_fingerprint
+                self._last_inspector = insp_raw
+                self._dirty_after_input = False
+            return ShellResult(exit_code=0, output=raw)
 
         # Owned but no actionable inspector children: use live full trees
         # until the next lifecycle transition, never a flags/count cache.
@@ -319,7 +326,8 @@ class ArkUIObservingDevice:
         return self._inner.dispatch_intent(spec)
 
     def perform_input(self, action: InputAction) -> ShellResult:
-        self._dirty_after_input = True
+        if self._enable_tx_cache:
+            self._dirty_after_input = True
         return self._inner.perform_input(action)
 
     def capture_screenshot(self, path: Path | None = None) -> bytes:
@@ -369,6 +377,8 @@ def configure_observation(
     *,
     semantic_equivalence: bool = True,
     lazy_observation: bool = True,
+    enable_tx_cache: bool = True,
+    enable_node_cache: bool = True,
     screen_size: tuple[int, int] = (1080, 2340),
 ) -> Any:
     """Algorithm 1 assembly helper: select one of the 4 orthogonal 2x2 ablation arms.
@@ -388,5 +398,7 @@ def configure_observation(
         target_bundle,
         semantic_equivalence=semantic_equivalence,
         lazy_observation=lazy_observation,
+        enable_tx_cache=enable_tx_cache,
+        enable_node_cache=enable_node_cache,
         screen_size=screen_size,
     )
